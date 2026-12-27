@@ -2437,6 +2437,20 @@ static int debug_stopped_session_authorized(uint32_t pid,
         g_stopgo_last_signal);
 }
 
+static int debug_validate_stopped_handle(
+    int fd, struct cmd_packet *packet, unsigned char client_idx) {
+    if (!packet || !packet->data ||
+        packet->datalen != sizeof(struct cmd_debug_validate_stopped_packet)) {
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+    const struct cmd_debug_validate_stopped_packet *vp =
+        (const struct cmd_debug_validate_stopped_packet *)packet->data;
+    net_send_int32(fd, debug_stopped_session_authorized(vp->pid, client_idx)
+                       ? CMD_SUCCESS : CMD_ERROR);
+    return 0;
+}
+
 static int debug_proc_alloc_stopped_handle(
     int fd, struct cmd_packet *packet, unsigned char client_idx) {
     if (!packet || !packet->data ||
@@ -3684,6 +3698,7 @@ int debug_handle(int fd, struct cmd_packet *packet, unsigned char client_idx) {
     case CMD_DEBUG_DETACH_VERIFIED: return debug_detach_verified_handle(fd, client_idx);
     case CMD_DEBUG_PROC_ALLOC_STOPPED: return debug_proc_alloc_stopped_handle(fd, packet, client_idx);
     case CMD_DEBUG_PROC_WRITE_STOPPED: return debug_proc_write_stopped_handle(fd, packet, client_idx);
+    case CMD_DEBUG_VALIDATE_STOPPED: return debug_validate_stopped_handle(fd, packet, client_idx);
     case 0xBDBB0003u: return debug_set_breakpoint_handle(fd, packet);
     case 0xBDBB0004u: return debug_set_watchpoint_handle(fd, packet);
     case 0xBDBB0005u: return debug_get_thread_list_handle(fd, packet);

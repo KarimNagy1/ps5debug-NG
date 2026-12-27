@@ -466,6 +466,7 @@ struct cmd_proc_info_response {
 /* Allocate/write target memory only inside the active debugger-owned SIGSTOP transaction. */
 #define CMD_DEBUG_PROC_ALLOC_STOPPED 0xBDBB0015u
 #define CMD_DEBUG_PROC_WRITE_STOPPED 0xBDBB0016u
+#define CMD_DEBUG_VALIDATE_STOPPED 0xBDBB0017u
 #define CMD_DEBUG_DETACH_RESULT_MAGIC 0x31564447u /* GVD1 */
 #define CMD_DEBUG_DETACH_RESULT_VERSION 1u
 #define CMD_DEBUG_DETACH_RESULT_SIZE 32u
@@ -520,6 +521,7 @@ struct cmd_debug_attach_packet {
 #define CMD_DEBUG_ATTACH_PACKET_SIZE 4
 
 
+struct cmd_debug_validate_stopped_packet { uint32_t pid; } __attribute__((packed));
 struct cmd_debug_proc_alloc_stopped_packet {
     uint32_t pid;
     uint64_t length;

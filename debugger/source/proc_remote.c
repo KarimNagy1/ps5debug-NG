@@ -675,8 +675,6 @@ int sys_proc_alloc_stopped(uint32_t pid, uint64_t length, uint64_t *out_addr)
     void *result = freebsd_mmap((unsigned long)pid, (void *)(uintptr_t)0x4000u,
                                 (unsigned long)length, 7, 0x1002, -1, 0);
     if ((intptr_t)result == -1 || (uintptr_t)result < 0x4000u) {
-        klog_printf("[proc] stopped-session mmap failed for pid=%u len=0x%llx\\n",
-                    pid, (unsigned long long)length);
         return -2;
     }
 

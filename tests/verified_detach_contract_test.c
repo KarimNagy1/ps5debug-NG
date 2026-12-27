@@ -110,6 +110,8 @@ static int test_stopped_session_commands_require_exact_owner(void) {
     CHECK(sizeof(struct cmd_debug_proc_write_stopped_packet) == 16u);
     CHECK(CMD_DEBUG_PROC_ALLOC_STOPPED == 0xBDBB0015u);
     CHECK(CMD_DEBUG_PROC_WRITE_STOPPED == 0xBDBB0016u);
+    CHECK(CMD_DEBUG_VALIDATE_STOPPED == 0xBDBB0017u);
+    CHECK(sizeof(struct cmd_debug_validate_stopped_packet) == 4u);
 
     CHECK(debug_stopped_session_is_owned(
         1u, 3u, 3u, 4242u, 4242u, 4242u, 0x11u));
