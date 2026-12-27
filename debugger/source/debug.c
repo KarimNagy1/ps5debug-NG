@@ -1791,10 +1791,14 @@ static int debug_pid_is_gone(int pid) {
 static void debug_detach_mark_target_gone(void) {
     g_debug_detach_result.flags |= DBG_DETACH_F_TARGET_GONE
                                  | DBG_DETACH_F_CLEANUP_OK;
-    g_debug_detach_result.resume_rc = -1;
-    g_debug_detach_result.resume_errno = ESRCH;
-    g_debug_detach_result.ptrace_rc = -1;
-    g_debug_detach_result.ptrace_errno = ESRCH;
+    if (!(g_debug_detach_result.flags & DBG_DETACH_F_RESUME_OK)) {
+        g_debug_detach_result.resume_rc = -1;
+        g_debug_detach_result.resume_errno = ESRCH;
+    }
+    if (!(g_debug_detach_result.flags & DBG_DETACH_F_PTRACE_OK)) {
+        g_debug_detach_result.ptrace_rc = -1;
+        g_debug_detach_result.ptrace_errno = ESRCH;
+    }
 }
 
 static int debug_restore_target_byte(int pid, uint64_t address, uint8_t value) {
@@ -1823,7 +1827,7 @@ static int int3_scan_stuck_strict(int pid, const uint64_t *bp_addrs, int n_bps) 
     for (int i = 0; i < (int)lr; i++) {
         errno = 0;
         if (ptrace_raw(PT_GETREGS, lwpids[i], regs_buf, 0) != 0) {
-            if (errno == ESRCH) continue;
+            if (errno == ESRCH || errno == 16) continue;
             free(lwpids);
             return -1;
         }
@@ -1994,15 +1998,25 @@ int debug_full_teardown(void *svc,
     kern_proc_cache_flush();
     kern_thread_cache_flush();
 
+    if (!(g_debug_detach_result.flags & DBG_DETACH_F_TARGET_GONE)
+        && debug_pid_is_gone(pid))
+        debug_detach_mark_target_gone();
+
     struct elev_state es;
     memset(&es, 0, sizeof(es));
-    errno = 0;
-    int elevate_rc = elev_save_and_set(&es);
-    int elevate_errno = errno;
-    if (elevate_rc != 0) {
-        g_debug_detach_result.ptrace_rc = elevate_rc;
-        g_debug_detach_result.ptrace_errno = elevate_errno;
-        goto detach_failed;
+    if (!(g_debug_detach_result.flags & DBG_DETACH_F_TARGET_GONE)) {
+        errno = 0;
+        int elevate_rc = elev_save_and_set(&es);
+        int elevate_errno = errno;
+        if (elevate_rc != 0) {
+            if (debug_pid_is_gone(pid)) {
+                debug_detach_mark_target_gone();
+            } else {
+                g_debug_detach_result.ptrace_rc = elevate_rc;
+                g_debug_detach_result.ptrace_errno = elevate_errno;
+                goto detach_failed;
+            }
+        }
     }
 
     if (!(g_debug_detach_result.flags & DBG_DETACH_F_CLEANUP_OK)
@@ -2043,16 +2057,21 @@ int debug_full_teardown(void *svc,
                 &es, pid, &resume_rc, &resume_errno, &reacquire_errno);
             g_debug_detach_result.resume_rc = resume_rc;
             g_debug_detach_result.resume_errno = resume_errno;
-            if (resume_rc == 0)
+            if (resume_rc == 0) {
                 g_debug_detach_result.flags |= DBG_DETACH_F_RESUME_OK;
-            if (resume_status == -2) {
+            } else if (debug_pid_is_gone(pid)) {
+                debug_detach_mark_target_gone();
+            }
+            if (resume_status == -2
+                && !(g_debug_detach_result.flags & DBG_DETACH_F_TARGET_GONE)) {
                 g_debug_detach_result.ptrace_rc = -1;
                 g_debug_detach_result.ptrace_errno = reacquire_errno;
                 goto detach_failed;
             }
         }
 
-        if (!(g_debug_detach_result.flags & DBG_DETACH_F_PTRACE_OK)) {
+        if (!(g_debug_detach_result.flags & DBG_DETACH_F_TARGET_GONE)
+            && !(g_debug_detach_result.flags & DBG_DETACH_F_PTRACE_OK)) {
             if (debug_stop_target_for_teardown(pid, NULL) != 0) {
                 int stop_errno = errno;
                 if (debug_pid_is_gone(pid)) {
