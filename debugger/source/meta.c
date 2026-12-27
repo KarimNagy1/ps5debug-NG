@@ -96,6 +96,7 @@ void    *g_proc_rw_mutex = NULL;
 void    *g_debug_arbiter_mutex = NULL;
 void    *kr_fast_mutex   = NULL;
 static void *g_client_mutex = NULL;
+static uint8_t g_client_free_active[SERVER_MAXCLIENTS];
 
 uint32_t g_stopgo_mode          = 0;
 uint32_t g_stopgo_target_pid    = 0;
@@ -123,6 +124,7 @@ void server_state_init(void) {
         scePthreadMutexInit(&kr_fast_mutex, NULL, "ps5d_krfast");
     }
     memset(g_clients, 0, sizeof(g_clients));
+    memset(g_client_free_active, 0, sizeof(g_client_free_active));
     g_debug_attached       = 0;
     g_stopgo_resume_signal = 0xFFFFFFFFu;
     g_stopgo_resume_pid    = 0;
@@ -174,6 +176,8 @@ void free_client(void *svc_) {
     scePthreadMutexLock(&g_client_mutex);
     close(svc->fd);
     svc->fd = -1;
+    if (slot >= 0 && slot < SERVER_MAXCLIENTS)
+        g_client_free_active[slot] = 1;
     scePthreadMutexUnlock(&g_client_mutex);
     if (svc->debugging != 0) {
         scePthreadMutexLock(&g_debug_arbiter_mutex);
@@ -186,12 +190,19 @@ void free_client(void *svc_) {
         if (teardown_rc != 0) {
             /* Keep the client slot and its debugger context quarantined. A
                later verified-detach request from another client can retry. */
+            scePthreadMutexLock(&g_client_mutex);
+            if (slot >= 0 && slot < SERVER_MAXCLIENTS)
+                g_client_free_active[slot] = 0;
+            scePthreadMutexUnlock(&g_client_mutex);
             return;
         }
     }
-    /* Publish the free slot only after verified teardown and the full clear. */
+    /* The in-progress bit prevents a recovery request from publishing this
+       slot while its original client thread is still unwinding free_client(). */
     scePthreadMutexLock(&g_client_mutex);
     memset(svc, 0, SERVER_CLIENT_STRIDE);
+    if (slot >= 0 && slot < SERVER_MAXCLIENTS)
+        g_client_free_active[slot] = 0;
     scePthreadMutexUnlock(&g_client_mutex);
 }
 
@@ -202,7 +213,10 @@ void debug_release_quarantined_client(void *svc_) {
     if (slot < 0 || slot >= SERVER_MAXCLIENTS) return;
 
     scePthreadMutexLock(&g_client_mutex);
-    if (svc->active != 0 && svc->fd < 0 && svc->debugging == 0)
+    if (svc->active != 0 && svc->fd < 0 && svc->debugging == 0
+        && !g_client_free_active[slot]) {
         memset(svc, 0, SERVER_CLIENT_STRIDE);
+        g_client_free_active[slot] = 0;
+    }
     scePthreadMutexUnlock(&g_client_mutex);
 }
