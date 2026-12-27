@@ -471,8 +471,7 @@ struct cmd_proc_info_response {
 #define DBG_DETACH_F_PTRACE_ATTEMPTED 0x00000004u
 #define DBG_DETACH_F_PTRACE_OK        0x00000008u
 #define DBG_DETACH_F_TARGET_GONE      0x00000010u
-#define DBG_DETACH_F_CLEANUP_OK       0x00000020u
-#define DBG_DETACH_F_KNOWN_MASK       0x0000003Fu
+#define DBG_DETACH_F_KNOWN_MASK       0x0000001Fu
 
 struct cmd_debug_detach_result {
     uint32_t magic;
