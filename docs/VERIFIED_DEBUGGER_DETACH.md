@@ -68,10 +68,10 @@ If the owner connection closes while teardown is incomplete, its client slot and
 
 The latest server-source revision was built by both the push and draft-PR workflows on Ubuntu 22.04 with Clang/LLD 18.1.8:
 
-- Draft PR workflow: [run 52038265879](https://github.com/KarimNagy1/ps5debug-NG/actions/runs/52038265879) — **passed**.
+- Draft PR workflow: [run 52038473159](https://github.com/KarimNagy1/ps5debug-NG/actions/runs/52038473159) — **passed**.
 - The contract runner reported `verified detach contract: 4 groups passed` under AddressSanitizer and UndefinedBehaviorSanitizer.
 - Debugger and installer PS5 ELF compiled and passed `file` / `readelf` validation: **4,076,024 bytes**.
 - ELF SHA-256: `992c63c4cbed76626b9297e9a1a38562ccafc0e269d4297ffff986854430bab2`.
-- Test-stage artifact: [artifact 17947327734](https://github.com/KarimNagy1/ps5debug-NG/actions/runs/52038265879/artifacts/17947327734); ZIP SHA-256 `5885a536b11105f35289f0bc3d9b42eb204b29d19a07f5aa44636e3037b8fa75`; expiry 2027-01-10.
+- Test-stage artifact: [artifact 17947183906](https://github.com/KarimNagy1/ps5debug-NG/actions/runs/52038473159/artifacts/17947183906); ZIP SHA-256 `0f661df39b7637c68508bbfe8512a13098a8eae4b1d83114cd9a97e6f73867e6`; expiry 2027-01-10.
 
 These results prove source-level contract tests and payload compilation only. **No live PS5 debugger attach/detach, application-resume, retry/disconnect-recovery, or GTA VI gameplay acceptance has been performed.** The artifact is test-stage, not a validated debugger release.
