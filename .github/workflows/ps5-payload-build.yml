@@ -57,25 +57,19 @@ jobs:
           . /etc/os-release
           test "$ID" = ubuntu
           test "$VERSION_ID" = "22.04"
-          test -x build.sh
+          # build.sh is intentionally tracked as mode 100644; invoke it with bash.
+          test -f build.sh
+          bash -n build.sh
+          test -f ps5-payload-sdk/Makefile
           git config --get core.symlinks || true
-          python3 - <<'PY'
-          from pathlib import Path
-          root = Path(".")
-          broken = []
-          for path in (root / "ps5-payload-sdk/include/freebsd").rglob("*"):
-              if path.is_symlink() and not path.exists():
-                  broken.append(str(path))
-          if broken:
-              raise SystemExit("broken SDK symlinks:\n" + "\n".join(broken))
-          print("SDK symlinks: verified")
-          PY
+          # The project's own verify_sdk_links() checks the exact tracked
+          # symlink targets before the SDK or payload build begins.
 
       - name: Build debugger and installer
         env:
           WRITE_DIAG: "0"
           WRITE_PATH: "0"
-        run: ./build.sh
+        run: bash ./build.sh
 
       - name: Validate and checksum test payload
         shell: bash
