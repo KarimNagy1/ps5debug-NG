@@ -462,6 +462,32 @@ struct cmd_proc_info_response {
 } __attribute__((packed));
 
 #define CMD_DEBUG_ATTACH        0xBDBB0001u
+#define CMD_DEBUG_DETACH_VERIFIED 0xBDBB0014u
+#define CMD_DEBUG_DETACH_RESULT_MAGIC 0x31564447u /* GVD1 */
+#define CMD_DEBUG_DETACH_RESULT_VERSION 1u
+#define CMD_DEBUG_DETACH_RESULT_SIZE 32u
+#define DBG_DETACH_F_RESUME_ATTEMPTED 0x00000001u
+#define DBG_DETACH_F_RESUME_OK        0x00000002u
+#define DBG_DETACH_F_PTRACE_ATTEMPTED 0x00000004u
+#define DBG_DETACH_F_PTRACE_OK        0x00000008u
+#define DBG_DETACH_F_TARGET_GONE      0x00000010u
+#define DBG_DETACH_F_CLEANUP_OK       0x00000020u
+#define DBG_DETACH_F_KNOWN_MASK       0x0000003Fu
+
+struct cmd_debug_detach_result {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t flags;
+    uint32_t pid;
+    int32_t  resume_rc;
+    int32_t  resume_errno;
+    int32_t  ptrace_rc;
+    int32_t  ptrace_errno;
+} __attribute__((packed));
+
+_Static_assert(sizeof(struct cmd_debug_detach_result) == CMD_DEBUG_DETACH_RESULT_SIZE,
+               "verified detach result wire size changed");
 #define CMD_DEBUG_SET_BREAKPOINT 0xBDBB0003u
 #define CMD_DEBUG_SET_WATCHPOINT 0xBDBB0004u
 
