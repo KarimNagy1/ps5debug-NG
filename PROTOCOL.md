@@ -1206,6 +1206,14 @@ All structs are `__attribute__((packed))`; most are defined in
 | `cmd_console_print_packet` (in `console.c`)  | 4 | `u32 length;`                                                          |
 | `cmd_console_notify_packet` (in `console.c`) | 8 | `u32 messageType; u32 length;`                                         |
 
+## 2.2a Verified debugger detach (additive protocol v1)
+
+- `CMD_DEBUG_DETACH_VERIFIED = 0xBDBB0014`.
+- Request body: none.
+- Response framing: status word followed by exactly 32 raw bytes of `struct cmd_debug_detach_result`. The status word acknowledges the result-record phase only; it is not itself evidence of successful teardown.
+- Record fields, offsets, flags, and acceptance rules are defined in [docs/VERIFIED_DEBUGGER_DETACH.md](docs/VERIFIED_DEBUGGER_DETACH.md) and `common/include/protocol.h`.
+- The legacy `CMD_DEBUG_DETACH = 0xBDBB0002` remains unchanged.
+
 ## 6. Response packet appendix
 
 | Struct                                  | Size | Fields                                                                    |
