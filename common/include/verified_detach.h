@@ -19,6 +19,34 @@ static inline void debug_detach_result_init(
     result->ptrace_errno = 0;
 }
 
+
+/* The daemon explicitly stopped this PID with CMD_DEBUG_PROCESS_STOP.
+ * A successful PT_DETACH both releases the ptrace stop and detaches, so one
+ * syscall satisfies the logical resume and detach stages atomically. */
+static inline int debug_detach_owned_stop_matches(
+    uint32_t owned_stop_pid, uint32_t pid) {
+    return pid != 0 && owned_stop_pid == pid;
+}
+
+static inline void debug_detach_result_record_ptrace_release(
+    struct cmd_debug_detach_result *result,
+    int32_t rc, int32_t saved_errno) {
+    if (!result) return;
+    result->flags |= DBG_DETACH_F_RESUME_ATTEMPTED
+        | DBG_DETACH_F_PTRACE_ATTEMPTED;
+    result->resume_rc = rc;
+    result->resume_errno = saved_errno;
+    result->ptrace_rc = rc;
+    result->ptrace_errno = saved_errno;
+    if (rc == 0) {
+        result->flags |= DBG_DETACH_F_RESUME_OK
+            | DBG_DETACH_F_PTRACE_OK;
+    } else {
+        result->flags &= ~(DBG_DETACH_F_RESUME_OK
+            | DBG_DETACH_F_PTRACE_OK);
+    }
+}
+
 static inline int debug_detach_result_is_valid(
     const struct cmd_debug_detach_result *result) {
     if (!result
