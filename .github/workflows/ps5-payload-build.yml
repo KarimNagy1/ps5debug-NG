@@ -65,6 +65,9 @@ jobs:
           # The project's own verify_sdk_links() checks the exact tracked
           # symlink targets before the SDK or payload build begins.
 
+      - name: Run verified-detach contract tests
+        run: bash tests/run_verified_detach_contract_tests.sh
+
       - name: Build debugger and installer
         env:
           WRITE_DIAG: "0"
