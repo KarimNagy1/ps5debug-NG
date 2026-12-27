@@ -1879,12 +1879,13 @@ static int debug_cleanup_attached_target(void *svc, int pid) {
     if (fw_hwdbg_unsupported()) {
         for (int i = 0; i < 4; i++) {
             if (!g_sw_wp[i].enabled || g_sw_wp[i].breaktype != 0
-                || !g_sw_wp[i].address)
+                || !g_sw_wp[i].exec_armed || !g_sw_wp[i].address)
                 continue;
             if (debug_restore_target_byte(pid, g_sw_wp[i].address,
                                           g_sw_wp[i].exec_saved_byte) != 0)
                 return 1;
-            g_sw_wp[i].exec_armed = 0;
+            /* Keep exec_armed until the whole cleanup stage commits. If the
+               subsequent LWP sweep fails, a retry must revisit this address. */
             teardown_bp_addrs[teardown_n_bps++] = g_sw_wp[i].address;
         }
     }
