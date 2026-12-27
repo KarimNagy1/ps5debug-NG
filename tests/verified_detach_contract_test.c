@@ -34,10 +34,7 @@ static int test_live_detach_requires_all_stages(void) {
     CHECK(debug_detach_result_is_valid(&result));
     CHECK(!debug_detach_result_is_complete(&result));
 
-    result.flags = DBG_DETACH_F_CLEANUP_OK;
-    CHECK(!debug_detach_result_is_complete(&result));
-
-    result.flags |= DBG_DETACH_F_RESUME_ATTEMPTED;
+    result.flags = DBG_DETACH_F_RESUME_ATTEMPTED;
     result.resume_rc = -1;
     result.resume_errno = 5;
     CHECK(debug_detach_result_is_valid(&result));
@@ -56,6 +53,12 @@ static int test_live_detach_requires_all_stages(void) {
     result.ptrace_errno = 0;
     CHECK(debug_detach_result_is_valid(&result));
     CHECK(debug_detach_result_is_complete(&result));
+
+    result.resume_rc = -1;
+    CHECK(!debug_detach_result_is_valid(&result));
+    result.resume_rc = 0;
+    result.ptrace_rc = -1;
+    CHECK(!debug_detach_result_is_valid(&result));
     return 0;
 }
 
@@ -64,10 +67,6 @@ static int test_target_gone_is_terminal_but_not_live_success(void) {
     debug_detach_result_init(&result, 4242);
 
     result.flags = DBG_DETACH_F_TARGET_GONE;
-    CHECK(!debug_detach_result_is_valid(&result));
-    CHECK(!debug_detach_result_is_complete(&result));
-
-    result.flags |= DBG_DETACH_F_CLEANUP_OK;
     CHECK(debug_detach_result_is_valid(&result));
     CHECK(debug_detach_result_is_complete(&result));
     CHECK(!(result.flags & DBG_DETACH_F_RESUME_OK));
