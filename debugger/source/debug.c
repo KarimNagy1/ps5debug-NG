@@ -1827,7 +1827,7 @@ static int int3_scan_stuck_strict(int pid, const uint64_t *bp_addrs, int n_bps) 
     for (int i = 0; i < (int)lr; i++) {
         errno = 0;
         if (ptrace_raw(PT_GETREGS, lwpids[i], regs_buf, 0) != 0) {
-            if (errno == ESRCH || errno == 16) continue;
+            if (errno == ESRCH) continue;
             free(lwpids);
             return -1;
         }
@@ -1843,15 +1843,6 @@ static int int3_scan_stuck_strict(int pid, const uint64_t *bp_addrs, int n_bps) 
     }
     free(lwpids);
     return stuck;
-}
-
-static int int3_iterative_sweep_verified(int pid,
-                                         const uint64_t *bp_addrs,
-                                         int n_bps) {
-    if (n_bps <= 0) return 0;
-    int3_iterative_sweep(pid, bp_addrs, n_bps);
-    int remaining = int3_scan_stuck_strict(pid, bp_addrs, n_bps);
-    return remaining == 0 ? 0 : 1;
 }
 
 static int debug_stop_target_for_teardown(int pid, int *out_lwp_count) {
@@ -1886,7 +1877,7 @@ static int debug_cleanup_attached_target(void *svc, int pid) {
 
     if (fw_hwdbg_unsupported()) {
         for (int i = 0; i < 4; i++) {
-            if (!g_sw_wp[i].enabled || !g_sw_wp[i].exec_armed
+            if (!g_sw_wp[i].enabled || g_sw_wp[i].breaktype != 0
                 || !g_sw_wp[i].address)
                 continue;
             if (debug_restore_target_byte(pid, g_sw_wp[i].address,
@@ -1897,12 +1888,13 @@ static int debug_cleanup_attached_target(void *svc, int pid) {
         }
     }
 
-    if (int3_iterative_sweep_verified(pid, teardown_bp_addrs,
-                                      teardown_n_bps) != 0)
-        return 1;
+    int3_iterative_sweep(pid, teardown_bp_addrs, teardown_n_bps);
 
     int lwp_count = 0;
     if (debug_stop_target_for_teardown(pid, &lwp_count) != 0)
+        return 1;
+    if (int3_scan_stuck_strict(pid, teardown_bp_addrs,
+                               teardown_n_bps) != 0)
         return 1;
 
     if (fw_hwdbg_unsupported())
