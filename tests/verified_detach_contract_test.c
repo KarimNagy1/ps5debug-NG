@@ -103,13 +103,49 @@ static int test_malformed_results_are_rejected(void) {
     return 0;
 }
 
+static int test_owned_stop_pid_is_exact(void) {
+    CHECK(debug_detach_owned_stop_matches(4242u, 4242u));
+    CHECK(!debug_detach_owned_stop_matches(4242u, 4243u));
+    CHECK(!debug_detach_owned_stop_matches(4242u, 0u));
+    CHECK(!debug_detach_owned_stop_matches(0u, 4242u));
+    return 0;
+}
+
+static int test_ptrace_detach_atomically_releases_owned_stop(void) {
+    struct cmd_debug_detach_result result;
+    const uint32_t all_stages =
+        DBG_DETACH_F_RESUME_ATTEMPTED | DBG_DETACH_F_RESUME_OK |
+        DBG_DETACH_F_PTRACE_ATTEMPTED | DBG_DETACH_F_PTRACE_OK;
+
+    debug_detach_result_init(&result, 4242u);
+    debug_detach_result_record_ptrace_release(&result, -1, 16);
+    CHECK(debug_detach_result_is_valid(&result));
+    CHECK((result.flags & all_stages) ==
+          (DBG_DETACH_F_RESUME_ATTEMPTED |
+           DBG_DETACH_F_PTRACE_ATTEMPTED));
+    CHECK(result.resume_rc == -1 && result.resume_errno == 16);
+    CHECK(result.ptrace_rc == -1 && result.ptrace_errno == 16);
+    CHECK(!debug_detach_result_is_complete(&result));
+
+    /* A retry repeats the atomic PT_DETACH release and replaces the failure. */
+    debug_detach_result_record_ptrace_release(&result, 0, 0);
+    CHECK(debug_detach_result_is_valid(&result));
+    CHECK((result.flags & all_stages) == all_stages);
+    CHECK(result.resume_rc == 0 && result.resume_errno == 0);
+    CHECK(result.ptrace_rc == 0 && result.ptrace_errno == 0);
+    CHECK(debug_detach_result_is_complete(&result));
+    return 0;
+}
+
 int main(void) {
     if (test_wire_layout()
         || test_live_detach_requires_all_stages()
         || test_target_gone_is_terminal_but_not_live_success()
-        || test_malformed_results_are_rejected())
+        || test_malformed_results_are_rejected()
+        || test_owned_stop_pid_is_exact()
+        || test_ptrace_detach_atomically_releases_owned_stop())
         return 1;
 
-    puts("verified detach contract: 4 groups passed");
+    puts("verified detach contract: 6 groups passed");
     return 0;
 }
