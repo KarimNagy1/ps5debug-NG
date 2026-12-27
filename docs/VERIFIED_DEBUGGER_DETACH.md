@@ -1,41 +1,69 @@
-# ps5debug-NG verified detach contract
+# ps5debug-NG verified-detach protocol contract
 
-Status: **protocol definition and compatibility dispatch are being developed on the fork branch. The teardown engine is not yet accepted as verified.**
+Status: **server implementation is committed on `feature/verified-debugger-detach-v1`; host contract tests are present. Full PS5 payload compilation and hardware acceptance are still pending.**
 
-## New additive command
+This extension is required before ModestDresser's 01.003.001 stopped-process four-site transaction may report that the title was safely resumed and detached. The legacy `CMD_DEBUG_DETACH` acknowledgement remains unverified.
+
+## Confirmed v1.3.4 failure mode
+
+The audited server path cleared `g_debug_attached`, `curdbgctx`, `curdbgcli`, and the owning service's `debugging` flag before attempting application resume and kernel `PT_DETACH`. It ignored both results and sent `CMD_SUCCESS` unconditionally. Once the connection closed, `free_client()` could therefore skip cleanup or discard the only recovery context.
+
+## Versioned command
 
 - Opcode: `CMD_DEBUG_DETACH_VERIFIED = 0xBDBB0014`.
 - Request body: empty.
-- Response: one normal status word followed by exactly 32 raw bytes of `struct cmd_debug_detach_result`. A `CMD_SUCCESS` status means only that the result record follows; the record's flags determine whether teardown actually completed.
-- Legacy `CMD_DEBUG_DETACH = 0xBDBB0002` remains unchanged for existing clients.
+- First response word: the normal bit-swapped `CMD_SUCCESS` status means only that the versioned record follows. It is **not** proof that teardown completed.
+- Follow the status word with exactly 32 raw little-endian bytes of `struct cmd_debug_detach_result`.
+- An unauthorized caller receives `CMD_ERROR` and no record.
 
-The 32-byte record is little-endian and packed:
+The packed record layout is:
 
-| Offset | Type | Field |
+| Offset | Size | Field |
+|---:|---:|---|
+| 0x00 | 4 | magic `0x31564447` (`GVD1`) |
+| 0x04 | 2 | protocol version (1) |
+| 0x06 | 2 | record size (32) |
+| 0x08 | 4 | result flags |
+| 0x0C | 4 | target PID |
+| 0x10 | 4 | application-resume return code |
+| 0x14 | 4 | application-resume errno captured immediately |
+| 0x18 | 4 | kernel `PT_DETACH` return code |
+| 0x1C | 4 | kernel `PT_DETACH` errno captured immediately |
+
+## Result flags and acceptance
+
+| Bit | Name | Meaning |
 |---:|---|---|
-| 0x00 | uint32_t | magic `0x31564447` (`GVD1`) |
-| 0x04 | uint16_t | version (1) |
-| 0x06 | uint16_t | record size (32) |
-| 0x08 | uint32_t | result flags |
-| 0x0C | uint32_t | target PID |
-| 0x10 | int32_t | application-resume return code |
-| 0x14 | int32_t | application-resume errno |
-| 0x18 | int32_t | kernel `PT_DETACH` return code |
-| 0x1C | int32_t | kernel `PT_DETACH` errno |
+| 0 | `RESUME_ATTEMPTED` | Application resume was attempted. |
+| 1 | `RESUME_OK` | Application resume returned success. |
+| 2 | `PTRACE_ATTEMPTED` | Kernel `PT_DETACH` was attempted. |
+| 3 | `PTRACE_OK` | Kernel `PT_DETACH` returned success. |
+| 4 | `TARGET_GONE` | Target PID was confirmed gone (`ESRCH`); diagnostic/terminal only. |
 
-Flags: bit 0 resume attempted; bit 1 resume succeeded; bit 2 `PT_DETACH` attempted; bit 3 `PT_DETACH` succeeded; bit 4 target already gone; bit 5 all debugger cleanup succeeded. Reserved bits are invalid.
+Bits outside `0x1F` are invalid. The client must reject a truncated record, wrong magic/version/size/PID, reserved bits, or any nonzero syscall return code. Verified live detach requires bits 0–3 all set, bit 4 clear, and both return codes equal to zero.
 
-A consumer must reject malformed, truncated, wrong-PID, wrong-version, wrong-size, or reserved-bit records. Full success requires bits 0,1,2,3,5 and both syscall return codes zero, with bit 4 clear. A dead target is a distinct outcome, not a successful live-title resume/detach.
+`TARGET_GONE` is a terminal server-cleanup outcome, not proof that a live title resumed. ModestDresser must reject it as a successful live-title detach.
 
-## Required implementation invariants
+Cleanup has no separate wire flag in v1. The server enforces the ordering invariant: it does not attempt or record application resume or `PT_DETACH` until breakpoint, watchpoint/page-guard and per-thread debug-register cleanup has completed. A cleanup failure returns a partial result without all bits 0–3, so the client cannot accept it.
 
-1. Do not clear `g_debug_attached`, `curdbgctx`, `curdbgcli`, or the owner's `svc->debugging` flag until all required cleanup and final syscalls succeed.
-2. Track per-session progress for cleanup, application resume, and ptrace detach. A successful stage must not be repeated blindly on retry.
-3. Capture syscall return and errno immediately.
-4. On partial failure, preserve the session and owning client slot. A retry on the same connection must be possible.
-5. Disconnect with incomplete teardown must leave the debugger context pinned and prevent the client slot from being reused. It must not call `memset(svc, 0, ...)` while the old debugger context is still active.
-6. Breakpoint byte restoration, software-watchpoint byte/page restoration, and per-thread debug-register clearing must be accounted for. Existing helpers currently have void/unchecked paths; the implementation must either make those operations report success or mark cleanup unverified. It must never clear their state records on an unverified restoration.
-7. The legacy command may keep its historical best-effort semantics, but it must not be used to claim verified teardown.
-8. Host tests must cover resume failure, ptrace failure, each partial-retry path, cleanup failure, client disconnect, target exit, malformed records, and idempotent repeated requests.
+## Retry and ownership semantics
 
-This is a wire contract, not a claim that all lifecycle requirements have already been implemented. See the implementation progress in this branch and its tests.
+The teardown engine tracks completed stages for the single active debugger session:
+
+1. Restore saved software-breakpoint bytes and verify them by reading them back.
+2. Sweep and stop the target, then fail closed if breakpoint-related thread state cannot be verified.
+3. Restore software page guards and hardware debug registers, checking failures rather than clearing state unconditionally.
+4. Call the application-resume API and record its return code/errno.
+5. Call kernel `PT_DETACH` and record its return code/errno.
+
+Successful stages are retained across retries. If cleanup fails, resume and detach are not attempted. If resume succeeds but `PT_DETACH` fails, the next attempt does not repeat resume. The server does not clear `g_debug_attached`, owner pointers, callback socket, breakpoint/watchpoint state, or the owner client slot on partial failure. It marks the session broken and suspends normal debug-event polling.
+
+If the owner connection closes while teardown is incomplete, its client slot and debugger context remain quarantined. Another connected client can issue the verified command to retry; the slot is released only after the session reaches a terminal server-cleanup outcome. Completed results are cached until the next attach, allowing a lost response to be retrieved without redoing the operation.
+
+## Legacy compatibility
+
+`CMD_DEBUG_DETACH = 0xBDBB0002` retains its historical status-word framing and acknowledgement semantics for existing clients. Its `CMD_SUCCESS` must **never** be interpreted as verified teardown. New clients must use `CMD_DEBUG_DETACH_VERIFIED`; they must not fall back to the legacy command when the new opcode is unsupported.
+
+## Validation scope
+
+`tests/run_verified_detach_contract_tests.sh` checks the 32-byte field layout, malformed-result rejection, the live-detach acceptance rule, target-gone handling and retry-stage policy. These host tests validate the wire contract only. They do not replace a full PS5 debugger/installer payload build or controlled console validation.
