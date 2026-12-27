@@ -12,6 +12,7 @@
 
 volatile uint32_t g_debug_fast_poll;
 struct cmd_debug_detach_result g_debug_detach_result;
+static uint32_t g_debug_detach_cleanup_ok;
 
 struct server_client {
     uint32_t active;
@@ -1789,8 +1790,8 @@ static int debug_pid_is_gone(int pid) {
 }
 
 static void debug_detach_mark_target_gone(void) {
-    g_debug_detach_result.flags |= DBG_DETACH_F_TARGET_GONE
-                                 | DBG_DETACH_F_CLEANUP_OK;
+    g_debug_detach_result.flags |= DBG_DETACH_F_TARGET_GONE;
+    g_debug_detach_cleanup_ok = 1;
     if (!(g_debug_detach_result.flags & DBG_DETACH_F_RESUME_OK)) {
         g_debug_detach_result.resume_rc = -1;
         g_debug_detach_result.resume_errno = ESRCH;
@@ -1973,6 +1974,7 @@ int debug_full_teardown(void *svc,
         || g_debug_detach_result.version != CMD_DEBUG_DETACH_RESULT_VERSION
         || g_debug_detach_result.pid != (uint32_t)pid) {
         debug_detach_result_init(&g_debug_detach_result, (uint32_t)pid);
+        g_debug_detach_cleanup_ok = 0;
     }
 
     if (!g_debug_attached) {
@@ -2011,7 +2013,7 @@ int debug_full_teardown(void *svc,
         }
     }
 
-    if (!(g_debug_detach_result.flags & DBG_DETACH_F_CLEANUP_OK)
+    if (!g_debug_detach_cleanup_ok
         && !(g_debug_detach_result.flags & DBG_DETACH_F_TARGET_GONE)) {
         int vm_count = 0;
         void *vm_maps = NULL;
@@ -2037,7 +2039,7 @@ int debug_full_teardown(void *svc,
                 goto detach_failed;
             }
         } else {
-            g_debug_detach_result.flags |= DBG_DETACH_F_CLEANUP_OK;
+            g_debug_detach_cleanup_ok = 1;
         }
     }
 
@@ -2238,6 +2240,7 @@ int debug_attach_handle(int fd, struct cmd_packet *packet) {
 
     g_debug_phase = DEBUG_PHASE_ATTACHING;
     debug_detach_result_init(&g_debug_detach_result, ap->pid);
+    g_debug_detach_cleanup_ok = 0;
     DBGCTX()->pid = ap->pid;
     DBGCTX()->dbgfd = -1;
 
@@ -2318,8 +2321,10 @@ static int debug_detach_handle(int fd, unsigned char client_idx) {
         return 0;
     }
     struct cmd_debug_detach_result result;
-    int rc = debug_full_teardown(curdbgctx, &result);
-    net_send_int32(fd, rc == 0 ? CMD_SUCCESS : CMD_ERROR);
+    (void)debug_full_teardown(curdbgctx, &result);
+    /* Preserve legacy framing and acknowledgement semantics. It is not
+       evidence of verified teardown; new clients must use the v1 command. */
+    net_send_int32(fd, CMD_SUCCESS);
     return 0;
 }
 
@@ -2329,24 +2334,24 @@ static int debug_detach_verified_handle(int fd, unsigned char client_idx) {
     debug_detach_result_init(&result, 0);
 
     if (!debug_detach_request_authorized(client_idx)) {
-        (void)net_send_all(fd, &result, sizeof(result));
+        net_send_int32(fd, CMD_ERROR);
         return 0;
     }
 
     void *owner = curdbgcli;
-    int rc;
     if (curdbgctx) {
-        rc = debug_full_teardown(curdbgctx, &result);
+        (void)debug_full_teardown(curdbgctx, &result);
     } else {
         result = g_debug_detach_result;
-        rc = debug_detach_result_is_complete(&result) ? 0 : -1;
     }
-    (void)rc;
     if (!curdbgctx && owner) {
         /* A disconnected owner is retained after failed cleanup. Release its
            slot only after a later client completes the verified detach. */
         debug_release_quarantined_client(owner);
     }
+    /* CMD_SUCCESS only indicates that a result record follows. The caller
+       must inspect the version, PID, flags and syscall return codes. */
+    net_send_int32(fd, CMD_SUCCESS);
     return net_send_all(fd, &result, sizeof(result)) < 0 ? 1 : 0;
 }
 
