@@ -189,10 +189,16 @@ void free_client(void *svc_) {
         scePthreadMutexUnlock(&g_debug_arbiter_mutex);
         if (teardown_rc != 0) {
             /* Keep the client slot and its debugger context quarantined. A
-               later verified-detach request from another client can retry. */
+               later verified-detach request from another client can retry.
+               Re-check under the slot mutex: a recovery request may have
+               completed after this thread dropped the debugger arbiter but
+               before it clears the in-progress bit. */
             scePthreadMutexLock(&g_client_mutex);
-            if (slot >= 0 && slot < SERVER_MAXCLIENTS)
+            if (slot >= 0 && slot < SERVER_MAXCLIENTS) {
                 g_client_free_active[slot] = 0;
+                if (svc->active != 0 && svc->fd < 0 && svc->debugging == 0)
+                    memset(svc, 0, SERVER_CLIENT_STRIDE);
+            }
             scePthreadMutexUnlock(&g_client_mutex);
             return;
         }
