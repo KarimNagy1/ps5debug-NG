@@ -3459,6 +3459,11 @@ static int dispatch_one_debug_event(int debug_pid, int status) {
 }
 
 int dispatch_debug_events(void) {
+    /* A failed verified-detach stays attached for recovery, but normal event
+       polling must not race a partially completed teardown. */
+    if (!g_debug_attached || g_debug_phase == DEBUG_PHASE_BROKEN
+        || g_debug_phase == DEBUG_PHASE_DETACHING)
+        return 0;
     debug_handle_breakpoint_resume();
 
     struct { uint64_t tv_sec; uint64_t tv_usec; } now = {0,0};
