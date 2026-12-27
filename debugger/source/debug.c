@@ -13,6 +13,7 @@
 volatile uint32_t g_debug_fast_poll;
 struct cmd_debug_detach_result g_debug_detach_result;
 static uint32_t g_debug_detach_cleanup_ok;
+volatile uint32_t g_debug_detach_rpc_allowed;
 
 struct server_client {
     uint32_t active;
@@ -2030,17 +2031,26 @@ int debug_full_teardown(void *svc,
                 g_debug_detach_result.ptrace_errno = alive_errno;
                 goto detach_failed;
             }
-        } else if (debug_cleanup_attached_target(svc, pid) != 0) {
-            int cleanup_errno = errno;
-            if (debug_pid_is_gone(pid)) {
-                debug_detach_mark_target_gone();
-            } else {
-                g_debug_detach_result.ptrace_rc = -1;
-                g_debug_detach_result.ptrace_errno = cleanup_errno;
-                goto detach_failed;
-            }
         } else {
-            g_debug_detach_cleanup_ok = 1;
+            /* Software page-guard restoration may need the existing remote
+               mprotect RPC. Permit that RPC only for this attached target
+               while the teardown owns the debugger arbiter; the RPC returns
+               the phase to DETACHING before control returns here. */
+            g_debug_detach_rpc_allowed = 1;
+            int cleanup_rc = debug_cleanup_attached_target(svc, pid);
+            g_debug_detach_rpc_allowed = 0;
+            if (cleanup_rc != 0) {
+                int cleanup_errno = errno;
+                if (debug_pid_is_gone(pid)) {
+                    debug_detach_mark_target_gone();
+                } else {
+                    g_debug_detach_result.ptrace_rc = -1;
+                    g_debug_detach_result.ptrace_errno = cleanup_errno;
+                    goto detach_failed;
+                }
+            } else {
+                g_debug_detach_cleanup_ok = 1;
+            }
         }
     }
 
