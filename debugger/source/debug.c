@@ -2062,9 +2062,16 @@ int debug_full_teardown(void *svc,
                 g_debug_detach_result.ptrace_errno = reacquire_errno;
                 goto detach_failed;
             }
+            if (resume_status != 0
+                && !(g_debug_detach_result.flags & DBG_DETACH_F_TARGET_GONE)) {
+                /* Never detach ptrace while the title may still be suspended.
+                   Retain the session and retry the application-resume stage. */
+                goto detach_failed;
+            }
         }
 
         if (!(g_debug_detach_result.flags & DBG_DETACH_F_TARGET_GONE)
+            && (g_debug_detach_result.flags & DBG_DETACH_F_RESUME_OK)
             && !(g_debug_detach_result.flags & DBG_DETACH_F_PTRACE_OK)) {
             if (debug_stop_target_for_teardown(pid, NULL) != 0) {
                 int stop_errno = errno;
