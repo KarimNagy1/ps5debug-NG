@@ -9,10 +9,10 @@
 
 extern int kern_handle(int fd, struct cmd_packet *packet);
 extern int console_handle(int fd, struct cmd_packet *packet);
-__attribute__((weak)) int debug_handle(int fd, struct cmd_packet *packet);
+__attribute__((weak)) int debug_handle(int fd, struct cmd_packet *packet, unsigned char client_idx);
 
 __attribute__((weak)) int  dispatch_debug_events(void) { return 0; }
-__attribute__((weak)) void debug_full_teardown(void *dbgctx) { (void)dbgctx; }
+__attribute__((weak)) int debug_full_teardown(void *dbgctx, struct cmd_debug_detach_result *out) { (void)dbgctx; (void)out; return -1; }
 
 int handle_version(int fd, struct cmd_packet *packet) {
     (void)packet;
@@ -66,7 +66,7 @@ int cmd_handler(int fd, struct cmd_packet *packet, unsigned char client_idx) {
     }
 
     if (VALID_PROC_CMD(cmd))    return proc_handle(fd, packet, client_idx);
-    if (VALID_DEBUG_CMD(cmd) && debug_handle) return debug_handle(fd, packet);
+    if (VALID_DEBUG_CMD(cmd) && debug_handle) return debug_handle(fd, packet, client_idx);
     if (VALID_KERN_CMD(cmd))    return kern_handle(fd, packet);
     if (VALID_CONSOLE_CMD(cmd)) return console_handle(fd, packet);
 
@@ -177,11 +177,32 @@ void free_client(void *svc_) {
     scePthreadMutexUnlock(&g_client_mutex);
     if (svc->debugging != 0) {
         scePthreadMutexLock(&g_debug_arbiter_mutex);
-        debug_full_teardown(svc->dbgctx);
+        scePthreadMutexLock(&g_proc_rw_mutex);
+        scePthreadMutexLock(&g_server_mutex);
+        int teardown_rc = debug_full_teardown(svc->dbgctx, NULL);
+        scePthreadMutexUnlock(&g_server_mutex);
+        scePthreadMutexUnlock(&g_proc_rw_mutex);
         scePthreadMutexUnlock(&g_debug_arbiter_mutex);
+        if (teardown_rc != 0) {
+            /* Keep the client slot and its debugger context quarantined. A
+               later verified-detach request from another client can retry. */
+            return;
+        }
     }
-    /* Publish the free slot only after teardown and the complete clear. */
+    /* Publish the free slot only after verified teardown and the full clear. */
     scePthreadMutexLock(&g_client_mutex);
     memset(svc, 0, SERVER_CLIENT_STRIDE);
+    scePthreadMutexUnlock(&g_client_mutex);
+}
+
+void debug_release_quarantined_client(void *svc_) {
+    struct server_client *svc = (struct server_client *)svc_;
+    if (!svc) return;
+    long slot = svc - g_clients;
+    if (slot < 0 || slot >= SERVER_MAXCLIENTS) return;
+
+    scePthreadMutexLock(&g_client_mutex);
+    if (svc->active != 0 && svc->fd < 0 && svc->debugging == 0)
+        memset(svc, 0, SERVER_CLIENT_STRIDE);
     scePthreadMutexUnlock(&g_client_mutex);
 }
