@@ -467,6 +467,9 @@ struct cmd_proc_info_response {
 #define CMD_DEBUG_PROC_ALLOC_STOPPED 0xBDBB0015u
 #define CMD_DEBUG_PROC_WRITE_STOPPED 0xBDBB0016u
 #define CMD_DEBUG_VALIDATE_STOPPED 0xBDBB0017u
+#define CMD_DEBUG_PROC_READ_STOPPED 0xBDBB0018u
+#define CMD_DEBUG_PROC_READ_STOPPED_MAX 0x10000u
+#define CMD_DEBUG_PROC_WRITE_STOPPED_MAX 0x40000u
 #define CMD_DEBUG_DETACH_RESULT_MAGIC 0x31564447u /* GVD1 */
 #define CMD_DEBUG_DETACH_RESULT_VERSION 1u
 #define CMD_DEBUG_DETACH_RESULT_SIZE 32u
@@ -527,6 +530,13 @@ struct cmd_debug_proc_alloc_stopped_packet {
     uint64_t length;
 } __attribute__((packed));
 #define CMD_DEBUG_PROC_ALLOC_STOPPED_PACKET_SIZE 12u
+
+struct cmd_debug_proc_read_stopped_packet {
+    uint32_t pid;
+    uint64_t address;
+    uint32_t length;
+} __attribute__((packed));
+#define CMD_DEBUG_PROC_READ_STOPPED_PACKET_SIZE 16u
 
 struct cmd_debug_proc_write_stopped_packet {
     uint32_t pid;

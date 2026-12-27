@@ -107,6 +107,10 @@ static int test_malformed_results_are_rejected(void) {
 
 static int test_stopped_session_commands_require_exact_owner(void) {
     CHECK(sizeof(struct cmd_debug_proc_alloc_stopped_packet) == 12u);
+    CHECK(sizeof(struct cmd_debug_proc_read_stopped_packet) == 16u);
+    CHECK(CMD_DEBUG_PROC_READ_STOPPED == 0xBDBB0018u);
+    CHECK(CMD_DEBUG_PROC_READ_STOPPED_MAX == 0x10000u);
+    CHECK(CMD_DEBUG_PROC_WRITE_STOPPED_MAX == 0x40000u);
     CHECK(sizeof(struct cmd_debug_proc_write_stopped_packet) == 16u);
     CHECK(CMD_DEBUG_PROC_ALLOC_STOPPED == 0xBDBB0015u);
     CHECK(CMD_DEBUG_PROC_WRITE_STOPPED == 0xBDBB0016u);

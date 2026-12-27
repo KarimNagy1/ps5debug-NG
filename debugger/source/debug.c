@@ -2479,6 +2479,42 @@ static int debug_proc_alloc_stopped_handle(
     return net_send_all(fd, &address, sizeof(address)) < 0 ? 1 : 0;
 }
 
+static int debug_proc_read_stopped_handle(
+    int fd, struct cmd_packet *packet, unsigned char client_idx) {
+    if (!packet || !packet->data ||
+        packet->datalen != CMD_DEBUG_PROC_READ_STOPPED_PACKET_SIZE) {
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+
+    const struct cmd_debug_proc_read_stopped_packet *rp =
+        (const struct cmd_debug_proc_read_stopped_packet *)packet->data;
+    if (rp->length == 0u ||
+        rp->length > CMD_DEBUG_PROC_READ_STOPPED_MAX ||
+        !debug_stopped_session_authorized(rp->pid, client_idx)) {
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+
+    uint8_t *bytes = (uint8_t *)malloc(rp->length);
+    if (!bytes) {
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+    int read_rc = proc_read_mem_status(rp->pid, rp->address,
+                                       rp->length, bytes);
+    if (read_rc != 0) {
+        free(bytes);
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+
+    net_send_int32(fd, CMD_SUCCESS);
+    int send_rc = net_send_all(fd, bytes, (int)rp->length);
+    free(bytes);
+    return send_rc < 0 ? 1 : 0;
+}
+
 static int debug_proc_write_stopped_handle(
     int fd, struct cmd_packet *packet, unsigned char client_idx) {
     if (!packet || !packet->data ||
@@ -2488,7 +2524,7 @@ static int debug_proc_write_stopped_handle(
     }
     const struct cmd_debug_proc_write_stopped_packet *wp =
         (const struct cmd_debug_proc_write_stopped_packet *)packet->data;
-    if (wp->length == 0u || wp->length > 0x10000u ||
+    if (wp->length == 0u || wp->length > CMD_DEBUG_PROC_WRITE_STOPPED_MAX ||
         packet->datalen != CMD_DEBUG_PROC_WRITE_STOPPED_HEADER_SIZE + wp->length ||
         !debug_stopped_session_authorized(wp->pid, client_idx)) {
         net_send_int32(fd, CMD_ERROR);
@@ -3697,6 +3733,7 @@ int debug_handle(int fd, struct cmd_packet *packet, unsigned char client_idx) {
     case 0xBDBB0002u: return debug_detach_handle(fd, client_idx);
     case CMD_DEBUG_DETACH_VERIFIED: return debug_detach_verified_handle(fd, client_idx);
     case CMD_DEBUG_PROC_ALLOC_STOPPED: return debug_proc_alloc_stopped_handle(fd, packet, client_idx);
+    case CMD_DEBUG_PROC_READ_STOPPED: return debug_proc_read_stopped_handle(fd, packet, client_idx);
     case CMD_DEBUG_PROC_WRITE_STOPPED: return debug_proc_write_stopped_handle(fd, packet, client_idx);
     case CMD_DEBUG_VALIDATE_STOPPED: return debug_validate_stopped_handle(fd, packet, client_idx);
     case 0xBDBB0003u: return debug_set_breakpoint_handle(fd, packet);
