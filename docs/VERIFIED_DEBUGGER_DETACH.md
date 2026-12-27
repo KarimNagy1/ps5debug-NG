@@ -58,7 +58,7 @@ The teardown engine tracks completed stages for the single active debugger sessi
 
 Successful stages are retained across retries. If cleanup fails, resume and detach are not attempted. If resume succeeds but `PT_DETACH` fails, the next attempt does not repeat resume. The server does not clear `g_debug_attached`, owner pointers, callback socket, breakpoint/watchpoint state, or the owner client slot on partial failure. It marks the session broken and suspends normal debug-event polling.
 
-If the owner connection closes while teardown is incomplete, its client slot and debugger context remain quarantined. Another connected client can issue the verified command to retry; the slot is released only after the session reaches a terminal server-cleanup outcome. Completed results are cached until the next attach, allowing a lost response to be retrieved without redoing the operation.
+If the owner connection closes while teardown is incomplete, its client slot and debugger context remain quarantined. Another connected client can issue the verified command to retry; the slot is released only after the session reaches a terminal server-cleanup outcome. The per-slot `g_client_free_active` guard prevents a recovery request from clearing or reusing a slot while its original `free_client()` thread is still unwinding. The failed-disconnect path rechecks slot state while clearing that guard, so a recovery that completes in the unlock-to-return window does not leave a permanently occupied slot. Completed results are cached until the next attach, allowing a lost response to be retrieved without redoing the operation.
 
 ## Legacy compatibility
 
