@@ -61,6 +61,7 @@ static uint8_t rpc_wait_signal(int status)
 }
 
 extern void *g_debug_arbiter_mutex;
+extern volatile uint32_t g_debug_detach_rpc_allowed;
 static int   g_rpc_arbiter_held = 0;
 static int   g_rpc_debug_target = 0;
 static int   g_rpc_broken = 0;
@@ -321,8 +322,11 @@ int proc_rpc_stop_target(int wpid)
         if (target_pid == wpid) {
             /* A debugger-visible stop belongs to the client. Continuing it here
                would consume the breakpoint event and briefly run the game behind
-               the UI. Only a target known to be RUNNING may be borrowed for RPC. */
-            if (g_debug_phase != DEBUG_PHASE_RUNNING) {
+               the UI. During checked detach cleanup, the teardown owner may
+               borrow only its own target for the existing mprotect RPC path. */
+            if (g_debug_phase != DEBUG_PHASE_RUNNING
+                && !(g_debug_phase == DEBUG_PHASE_DETACHING
+                     && g_debug_detach_rpc_allowed)) {
                 rpc_arbiter_unlock();
                 return PROC_RPC_ERR_DEBUG_STATE;
             }
@@ -414,7 +418,9 @@ int proc_detach_or_stop(int pid)
         resume_app_via_self_id(pid);
         int rc = (int)ptrace_elev(7, pid, (void *)1, 0);
         int failed = g_rpc_broken || rc != 0;
-        g_debug_phase = failed ? DEBUG_PHASE_BROKEN : DEBUG_PHASE_RUNNING;
+        g_debug_phase = failed ? DEBUG_PHASE_BROKEN
+                                : (g_debug_detach_rpc_allowed
+                                   ? DEBUG_PHASE_DETACHING : DEBUG_PHASE_RUNNING);
         rpc_arbiter_unlock();
         return failed ? -1 : 0;
     }
