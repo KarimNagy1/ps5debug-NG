@@ -7,9 +7,16 @@
 #include "proc.h"
 #include "kern_rw_fast.h"
 #include "debug_state.h"
+#include "verified_detach.h"
+#include "debug_stopped_session.h"
 #include "Zydis.h"
 
 volatile uint32_t g_debug_fast_poll;
+struct cmd_debug_detach_result g_debug_detach_result;
+static uint32_t g_debug_detach_cleanup_ok;
+/* PID stopped explicitly by CMD_DEBUG_PROCESS_STOP; retained across retries. */
+static uint32_t g_debug_detach_owned_stop_pid;
+volatile uint32_t g_debug_detach_rpc_allowed;
 
 struct server_client {
     uint32_t active;
@@ -24,6 +31,7 @@ extern struct server_client g_clients[12];
 extern void    *curdbgcli;
 extern void    *curdbgctx;
 extern uint32_t g_debug_attached;
+extern void debug_release_quarantined_client(void *svc);
 extern void    *g_server_mutex;
 extern void    *g_proc_rw_mutex;
 
@@ -774,16 +782,23 @@ static void sw_wp_subpage_masks(uint64_t page_base,
     if (out_rdwr)   *out_rdwr   = rm;
 }
 
-static void sw_wp_restore_all_pgu(struct sw_wp_page *pg) {
-    if (!pg || !pg->fast_4k_ok) return;
+static int sw_wp_restore_all_pgu(struct sw_wp_page *pg) {
+    if (!pg) return 0;
+    if (!pg->fast_4k_ok) return pg->rw_pgu_mode ? 1 : 0;
     for (int k = 0; k < 4; k++) {
         uint64_t pte = 0;
-        if (kernel_copyout_fast((intptr_t)pg->pte_kaddr[k], &pte, 8) == 0
-            && (pte & 1ULL) && !(pte & 4ULL)) {
-            uint64_t u_pte = pte | 4ULL;
-            (void)kernel_copyin_fast(&u_pte, (intptr_t)pg->pte_kaddr[k], 8);
-        }
+        if (kernel_copyout_fast((intptr_t)pg->pte_kaddr[k], &pte, 8) != 0)
+            return 1;
+        if (!(pte & 1ULL) || (pte & 4ULL)) continue;
+        uint64_t u_pte = pte | 4ULL;
+        if (kernel_copyin_fast(&u_pte, (intptr_t)pg->pte_kaddr[k], 8) != 0)
+            return 1;
+        uint64_t verify = 0;
+        if (kernel_copyout_fast((intptr_t)pg->pte_kaddr[k], &verify, 8) != 0
+            || !(verify & 4ULL))
+            return 1;
     }
+    return 0;
 }
 
 static void sw_wp_apply_4k_wronly_subpages(struct sw_wp_page *pg) {
@@ -1744,20 +1759,24 @@ static int sw_wp_handle_segv_fast(int pid, uint32_t owner, uint64_t fault_addr,
     return 2;
 }
 
-static void sw_wp_teardown_pages(int pid) {
-    if (!fw_hwdbg_unsupported()) return;
+static int sw_wp_teardown_pages(int pid) {
+    if (!fw_hwdbg_unsupported()) return 0;
     for (int i = 0; i < 4; i++) {
-        if (g_sw_pg[i].active && (g_sw_pg[i].armed_prot != g_sw_pg[i].orig_prot
-                                  || g_sw_pg[i].rw_pgu_mode)) {
-            if (g_sw_pg[i].rw_pgu_mode) sw_wp_restore_all_pgu(&g_sw_pg[i]);
-            (void)sw_wp_target_mprotect(pid, NULL, 0,
-                                        g_sw_pg[i].page_base, g_sw_pg[i].orig_prot);
-            g_sw_pg[i].armed_prot  = g_sw_pg[i].orig_prot;
-            g_sw_pg[i].rw_pgu_mode = 0;
-            g_sw_pg[i].fast_4k_ok  = 0;
-            g_sw_pg[i].active      = 0;
+        struct sw_wp_page *pg = &g_sw_pg[i];
+        if (!pg->active) continue;
+        if (pg->rw_pgu_mode && sw_wp_restore_all_pgu(pg) != 0)
+            return 1;
+        if (pg->armed_prot != pg->orig_prot || pg->rw_pgu_mode) {
+            if (sw_wp_target_mprotect(pid, NULL, 0,
+                                      pg->page_base, pg->orig_prot) != 0)
+                return 1;
         }
+        pg->armed_prot  = pg->orig_prot;
+        pg->rw_pgu_mode = 0;
+        pg->fast_4k_ok  = 0;
+        pg->active      = 0;
     }
+    return 0;
 }
 
 static void debug_clear_watchpoint_shadow(void *svc) {
@@ -1767,164 +1786,404 @@ static void debug_clear_watchpoint_shadow(void *svc) {
     sw_wp_reset_state();
 }
 
-void debug_full_teardown(void *svc) {
-    if (!g_debug_attached) {
-        debug_clear_breakpoint_slots(svc);
-        debug_clear_watchpoint_shadow(svc);
-        g_debug_pending_wait_valid = 0;
-        g_debug_pending_wait_pid = 0;
-        g_debug_pending_wait_status = 0;
-        g_debug_phase = DEBUG_PHASE_DETACHED;
-        return;
+static int debug_pid_is_gone(int pid) {
+    if (pid <= 0) return 0;
+    errno = 0;
+    if (kill(pid, 0) == 0) return 0;
+    return errno == ESRCH;
+}
+
+static void debug_detach_mark_target_gone(void) {
+    g_debug_detach_result.flags |= DBG_DETACH_F_TARGET_GONE;
+    g_debug_detach_owned_stop_pid = 0;
+    g_debug_detach_cleanup_ok = 1;
+    if (!(g_debug_detach_result.flags & DBG_DETACH_F_RESUME_OK)) {
+        g_debug_detach_result.resume_rc = -1;
+        g_debug_detach_result.resume_errno = ESRCH;
     }
-
-    g_debug_phase = DEBUG_PHASE_DETACHING;
-
-    g_recently_disabled_count = 0;
-
-    debug_resume_cache_flush();
-    kern_proc_cache_flush();
-    kern_thread_cache_flush();
-
-    struct elev_state es;
-    int es_active = (elev_save_and_set(&es) == 0);
-
-    void *old_cli = curdbgcli;
-    curdbgcli = NULL;
-    if (old_cli) {
-        *(uint32_t *)((char *)old_cli + 8) = 0;
+    if (!(g_debug_detach_result.flags & DBG_DETACH_F_PTRACE_OK)) {
+        g_debug_detach_result.ptrace_rc = -1;
+        g_debug_detach_result.ptrace_errno = ESRCH;
     }
-    curdbgctx = NULL;
-    g_debug_attached = 0;
+}
 
-    uint32_t prev_state = g_stopgo_mode;
-    g_stopgo_resume_signal = 0xFFFFFFFFu;
-    g_stopgo_resume_pid  = 0;
-    if (prev_state == 2) {
-        g_stopgo_mode = 0;
-        g_stopgo_last_signal = 0xFFFFFFFFu;
-        g_stopgo_target_pid  = 0;
+static int debug_restore_target_byte(int pid, uint64_t address, uint8_t value) {
+    uint8_t verify = 0;
+    if (proc_write_mem((uint32_t)pid, address, 1, &value) != 0)
+        return 1;
+    if (proc_read_mem_status((uint32_t)pid, address, 1, &verify) != 0
+        || verify != value)
+        return 1;
+    return 0;
+}
+
+static int int3_scan_stuck_strict(int pid, const uint64_t *bp_addrs, int n_bps) {
+    if (n_bps <= 0) return 0;
+    int numlwps = (int)ptrace_raw(PT_GETNUMLWPS, pid, NULL, 0);
+    if (numlwps <= 0) return -1;
+    int *lwpids = (int *)net_alloc_buffer((unsigned long)(numlwps * 4));
+    if (!lwpids) return -1;
+    long lr = ptrace_raw(PT_GETLWPLIST, pid, lwpids, numlwps);
+    if (lr <= 0) {
+        free(lwpids);
+        return -1;
     }
-
-    int      pid   = svc ? *(int *)svc : 0;
-    uint32_t dbgfd = svc ? *(uint32_t *)((char *)svc + 4) : 0;
-
-    int   vm_count = 0;
-    void *vm_maps  = NULL;
-    int   alive_rc = sys_proc_vm_map((uint32_t)pid, &vm_maps, &vm_count);
-    if (alive_rc != 0) {
-        if (vm_maps) free(vm_maps);
-        ptrace_raw(PT_DETACH, pid, NULL, 0);
-        goto close_socket_and_unlock;
+    int stuck = 0;
+    uint8_t regs_buf[176];
+    for (int i = 0; i < (int)lr; i++) {
+        errno = 0;
+        if (ptrace_raw(PT_GETREGS, lwpids[i], regs_buf, 0) != 0) {
+            if (errno == ESRCH) continue;
+            free(lwpids);
+            return -1;
+        }
+        uint64_t rip = *(uint64_t *)(regs_buf + 0x88);
+        for (int b = 0; b < n_bps; b++) {
+            uint64_t a = bp_addrs[b];
+            if (rip == a + 1 || (rip > a + 1 && rip < a + 16)) {
+                stuck = 1;
+                break;
+            }
+        }
+        if (stuck) break;
     }
-    if (vm_maps) free(vm_maps);
+    free(lwpids);
+    return stuck;
+}
 
-    uint64_t teardown_bp_addrs[INT3_REWIND_MAX];
+static int debug_stop_target_for_teardown(int pid, int *out_lwp_count) {
+    errno = 0;
+    int count = (int)ptrace_raw(PT_GETNUMLWPS, pid, NULL, 0);
+    if (count == -1 && errno == 16) {
+        errno = 0;
+        if (kill(pid, 17) != 0) return 1;
+        if (debug_wait4_bounded(pid, NULL) != 1) return 1;
+        errno = 0;
+        count = (int)ptrace_raw(PT_GETNUMLWPS, pid, NULL, 0);
+    }
+    if (count <= 0) return 1;
+    if (out_lwp_count) *out_lwp_count = count;
+    return 0;
+}
+
+static int debug_cleanup_attached_target(void *svc, int pid) {
+    uint64_t teardown_bp_addrs[MAX_BREAKPOINTS + 4];
     int teardown_n_bps = 0;
+
     for (int i = 0; i < MAX_BREAKPOINTS; i++) {
         char *bp_entry = (char *)svc + i * DBG_BP_SLOT_SIZE;
         uint32_t enabled = *(uint32_t *)(bp_entry + 0x08);
         uint64_t address = *(uint64_t *)(bp_entry + 0x10);
-        if (enabled && address) {
-            proc_write_mem((uint32_t)pid, address, 1,
-                           bp_entry + DBG_BP_SLOT_SIZE);
-            if (teardown_n_bps < INT3_REWIND_MAX) {
-                teardown_bp_addrs[teardown_n_bps++] = address;
-            }
-        }
+        if (!enabled || !address) continue;
+        uint8_t saved = *(uint8_t *)(bp_entry + DBG_BP_SLOT_SIZE);
+        if (debug_restore_target_byte(pid, address, saved) != 0)
+            return 1;
+        teardown_bp_addrs[teardown_n_bps++] = address;
     }
+
     if (fw_hwdbg_unsupported()) {
         for (int i = 0; i < 4; i++) {
-            if (g_sw_wp[i].enabled && g_sw_wp[i].exec_armed && g_sw_wp[i].address) {
-                proc_write_mem((uint32_t)pid, g_sw_wp[i].address, 1,
-                               &g_sw_wp[i].exec_saved_byte);
-                if (teardown_n_bps < INT3_REWIND_MAX) {
-                    teardown_bp_addrs[teardown_n_bps++] = g_sw_wp[i].address;
-                }
-                g_sw_wp[i].exec_armed = 0;
-            }
+            if (!g_sw_wp[i].enabled || g_sw_wp[i].breaktype != 0
+                || !g_sw_wp[i].exec_armed || !g_sw_wp[i].address)
+                continue;
+            if (debug_restore_target_byte(pid, g_sw_wp[i].address,
+                                          g_sw_wp[i].exec_saved_byte) != 0)
+                return 1;
+            /* Keep exec_armed until the whole cleanup stage commits. If the
+               subsequent LWP sweep fails, a retry must revisit this address. */
+            teardown_bp_addrs[teardown_n_bps++] = g_sw_wp[i].address;
         }
     }
 
     int3_iterative_sweep(pid, teardown_bp_addrs, teardown_n_bps);
 
-    /* Stop a running target before clearing registers/pages and calling
-       PT_DETACH: FreeBSD ptrace returns EBUSY if PT_DETACH runs while the
-       target is still executing. */
+    int lwp_count = 0;
+    if (debug_stop_target_for_teardown(pid, &lwp_count) != 0)
+        return 1;
+    if (int3_scan_stuck_strict(pid, teardown_bp_addrs,
+                               teardown_n_bps) != 0)
+        return 1;
+
+    if (fw_hwdbg_unsupported())
+        return sw_wp_teardown_pages(pid);
+
+    int *lwpids = (int *)net_alloc_buffer((unsigned long)(lwp_count * 4));
+    if (!lwpids) return 1;
+    long got = ptrace_raw(PT_GETLWPLIST, pid, lwpids, lwp_count);
+    if (got <= 0) {
+        free(lwpids);
+        return 1;
+    }
+
     char dr_buf[0x100];
-    int *lwpids = NULL;
-    int  count  = 0;
-
-    int rc = (int)ptrace_raw(PT_GETNUMLWPS, pid, NULL, 0);
-    if (rc == -1) {
-        if (errno != 16) {
-            goto free_and_detach;
-        }
-        if (kill(pid, 17) != 0
-            || debug_wait4_bounded(pid, NULL) != 1) {
-            goto free_and_detach;
-        }
-        rc = (int)ptrace_raw(PT_GETNUMLWPS, pid, NULL, 0);
-        if (rc <= 0) {
-            goto free_and_detach;
-        }
-    }
-
-    if (fw_hwdbg_unsupported()) {
-        if (sw_wp_has_active_pages()) {
-            sw_wp_teardown_pages(pid);
-        }
-        goto free_and_detach;
-    }
-
-    count = rc;
-    lwpids = (int *)net_alloc_buffer((unsigned long)(count * 4));
-    if (!lwpids) {
-        goto free_and_detach;
-    }
-    count = (int)ptrace_raw(PT_GETLWPLIST, pid, lwpids, count);
-    if (count == -1) {
-        goto free_and_detach;
-    }
-
-    if (count == 0) {
-        goto free_and_detach;
-    }
-
     memset(dr_buf, 0, sizeof(dr_buf));
     bool use_kernel_path = fw_uses_kernel_dbreg_path();
-    for (int i = 0; i < count; i++) {
+    int failed = 0;
+    for (int i = 0; i < (int)got; i++) {
         int lwpid = lwpids[i];
+        int rc = -1;
         if (use_kernel_path) {
-            if (kern_set_dbregs(pid, lwpid, dr_buf) != 0) {
-                ptrace_setdbregs_full(lwpid, dr_buf, false);
-            }
+            rc = kern_set_dbregs(pid, lwpid, dr_buf);
+            if (rc != 0)
+                rc = (int)ptrace_setdbregs_full(lwpid, dr_buf, false);
         } else {
-            ptrace_setdbregs_full(lwpid, dr_buf, false);
+            rc = (int)ptrace_setdbregs_full(lwpid, dr_buf, false);
+        }
+        if (rc != 0) {
+            failed = 1;
+            break;
+        }
+    }
+    free(lwpids);
+    return failed;
+}
+
+static int resume_app_unelev_checked(struct elev_state *es, int pid,
+                                     int *out_rc, int *out_errno,
+                                     int *out_reacquire_errno) {
+    int was_valid = es && es->valid;
+    if (was_valid) elev_restore(es);
+
+    errno = 0;
+    int rc = resume_app_via_self_id(pid);
+    int saved_errno = errno;
+
+    int reacquire_rc = 0;
+    int reacquire_errno = 0;
+    if (was_valid) {
+        errno = 0;
+        reacquire_rc = elev_save_and_set(es);
+        reacquire_errno = errno;
+    }
+    if (out_rc) *out_rc = rc;
+    if (out_errno) *out_errno = saved_errno;
+    if (out_reacquire_errno) *out_reacquire_errno = reacquire_errno;
+    if (reacquire_rc != 0) return -2;
+    return rc == 0 ? 0 : -1;
+}
+
+int debug_full_teardown(void *svc,
+                        struct cmd_debug_detach_result *out_result) {
+    if (!svc) {
+        if (out_result) *out_result = g_debug_detach_result;
+        return -1;
+    }
+
+    int pid = *(int *)svc;
+    int dbgfd = *(int *)((char *)svc + 4);
+    if (pid <= 0) {
+        if (out_result) *out_result = g_debug_detach_result;
+        return -1;
+    }
+
+    if (g_debug_detach_result.magic != CMD_DEBUG_DETACH_RESULT_MAGIC
+        || g_debug_detach_result.version != CMD_DEBUG_DETACH_RESULT_VERSION
+        || g_debug_detach_result.pid != (uint32_t)pid) {
+        debug_detach_result_init(&g_debug_detach_result, (uint32_t)pid);
+        g_debug_detach_cleanup_ok = 0;
+        g_debug_detach_owned_stop_pid = 0;
+    }
+
+    /* Capture the explicit SIGSTOP before changing the phase to DETACHING.
+       Keep the marker when teardown is partial so a retry does not call
+       sceApplicationContinue() against an already ptrace-stopped title. */
+    if (g_debug_phase == DEBUG_PHASE_EVENT_STOPPED
+        && g_stopgo_target_pid == (uint32_t)pid
+        && g_stopgo_last_signal == 0x11u) {
+        g_debug_detach_owned_stop_pid = (uint32_t)pid;
+    }
+    const bool release_owned_stop_with_ptrace =
+        debug_detach_owned_stop_matches(
+            g_debug_detach_owned_stop_pid, (uint32_t)pid);
+
+    if (!g_debug_attached) {
+        if (debug_detach_result_is_complete(&g_debug_detach_result)) {
+            g_debug_detach_owned_stop_pid = 0;
+            if (out_result) *out_result = g_debug_detach_result;
+            return 0;
+        }
+        if (out_result) *out_result = g_debug_detach_result;
+        return -1;
+    }
+
+    g_debug_phase = DEBUG_PHASE_DETACHING;
+    g_recently_disabled_count = 0;
+    debug_resume_cache_flush();
+    kern_proc_cache_flush();
+    kern_thread_cache_flush();
+
+    if (!(g_debug_detach_result.flags & DBG_DETACH_F_TARGET_GONE)
+        && debug_pid_is_gone(pid))
+        debug_detach_mark_target_gone();
+
+    struct elev_state es;
+    memset(&es, 0, sizeof(es));
+    if (!(g_debug_detach_result.flags & DBG_DETACH_F_TARGET_GONE)) {
+        errno = 0;
+        int elevate_rc = elev_save_and_set(&es);
+        int elevate_errno = errno;
+        if (elevate_rc != 0) {
+            if (debug_pid_is_gone(pid)) {
+                debug_detach_mark_target_gone();
+            } else {
+                g_debug_detach_result.ptrace_rc = elevate_rc;
+                g_debug_detach_result.ptrace_errno = elevate_errno;
+                goto detach_failed;
+            }
         }
     }
 
-free_and_detach:
-    if (lwpids) free(lwpids);
-    resume_app_unelev(&es, pid);
-    ptrace_raw(PT_DETACH, pid, NULL, 0);
-
-close_socket_and_unlock:
-    if (dbgfd > 0) {
-        close((int)dbgfd);
+    if (!g_debug_detach_cleanup_ok
+        && !(g_debug_detach_result.flags & DBG_DETACH_F_TARGET_GONE)) {
+        int vm_count = 0;
+        void *vm_maps = NULL;
+        errno = 0;
+        int alive_rc = sys_proc_vm_map((uint32_t)pid, &vm_maps, &vm_count);
+        int alive_errno = errno;
+        if (vm_maps) free(vm_maps);
+        if (alive_rc != 0) {
+            if (debug_pid_is_gone(pid)) {
+                debug_detach_mark_target_gone();
+            } else {
+                g_debug_detach_result.ptrace_rc = alive_rc;
+                g_debug_detach_result.ptrace_errno = alive_errno;
+                goto detach_failed;
+            }
+        } else {
+            /* Software page-guard restoration may need the existing remote
+               mprotect RPC. Permit that RPC only for this attached target
+               while the teardown owns the debugger arbiter; the RPC returns
+               the phase to DETACHING before control returns here. */
+            g_debug_detach_rpc_allowed = 1;
+            int cleanup_rc = debug_cleanup_attached_target(svc, pid);
+            g_debug_detach_rpc_allowed = 0;
+            if (cleanup_rc != 0) {
+                int cleanup_errno = errno;
+                if (debug_pid_is_gone(pid)) {
+                    debug_detach_mark_target_gone();
+                } else {
+                    g_debug_detach_result.ptrace_rc = -1;
+                    g_debug_detach_result.ptrace_errno = cleanup_errno;
+                    goto detach_failed;
+                }
+            } else {
+                g_debug_detach_cleanup_ok = 1;
+            }
+        }
     }
 
-    /* A command connection can attach again without being recreated. Clear
-       every slot after any live-target restores, including the dead-target
-       liveness-failure path, so a later arm cannot match stale state. */
-    debug_clear_breakpoint_slots(svc);
-    debug_clear_watchpoint_shadow(svc);
+    if (!(g_debug_detach_result.flags & DBG_DETACH_F_TARGET_GONE)
+        && release_owned_stop_with_ptrace) {
+        /* CMD_DEBUG_PROCESS_STOP already left this PID in a ptrace wait-stop.
+           sceApplicationContinue() is not the right release API for this state
+           (it can return EBUSY); PT_DETACH atomically resumes and detaches. */
+        if (debug_stop_target_for_teardown(pid, NULL) != 0) {
+            int stop_errno = errno;
+            if (debug_pid_is_gone(pid)) {
+                debug_detach_mark_target_gone();
+            } else {
+                g_debug_detach_result.ptrace_rc = -1;
+                g_debug_detach_result.ptrace_errno = stop_errno;
+                goto detach_failed;
+            }
+        } else {
+            errno = 0;
+            long ptrace_rc = ptrace_raw(PT_DETACH, pid, NULL, 0);
+            int ptrace_errno = errno;
+            debug_detach_result_record_ptrace_release(
+                &g_debug_detach_result, (int32_t)ptrace_rc,
+                (int32_t)ptrace_errno);
+            if (ptrace_rc != 0 && debug_pid_is_gone(pid))
+                debug_detach_mark_target_gone();
+        }
+    } else if (!(g_debug_detach_result.flags & DBG_DETACH_F_TARGET_GONE)) {
+        /* Normal debugger sessions still require application resume before
+           the server performs its stop-and-PT_DETACH sequence. */
+        if (!(g_debug_detach_result.flags & DBG_DETACH_F_RESUME_OK)) {
+            g_debug_detach_result.flags |= DBG_DETACH_F_RESUME_ATTEMPTED;
+            int resume_rc = -1, resume_errno = 0, reacquire_errno = 0;
+            int resume_status = resume_app_unelev_checked(
+                &es, pid, &resume_rc, &resume_errno, &reacquire_errno);
+            g_debug_detach_result.resume_rc = resume_rc;
+            g_debug_detach_result.resume_errno = resume_errno;
+            if (resume_rc == 0) {
+                g_debug_detach_result.flags |= DBG_DETACH_F_RESUME_OK;
+            } else if (debug_pid_is_gone(pid)) {
+                debug_detach_mark_target_gone();
+            }
+            if (resume_status == -2
+                && !(g_debug_detach_result.flags & DBG_DETACH_F_TARGET_GONE)) {
+                g_debug_detach_result.ptrace_rc = -1;
+                g_debug_detach_result.ptrace_errno = reacquire_errno;
+                goto detach_failed;
+            }
+            if (resume_status != 0
+                && !(g_debug_detach_result.flags & DBG_DETACH_F_TARGET_GONE)) {
+                /* Retain the session and retry the application-resume stage. */
+                goto detach_failed;
+            }
+        }
 
-    g_debug_pending_wait_valid = 0;
-    g_debug_pending_wait_pid = 0;
-    g_debug_pending_wait_status = 0;
-    g_debug_phase = DEBUG_PHASE_DETACHED;
-    if (es_active) elev_restore(&es);
+        if (!(g_debug_detach_result.flags & DBG_DETACH_F_TARGET_GONE)
+            && (g_debug_detach_result.flags & DBG_DETACH_F_RESUME_OK)
+            && !(g_debug_detach_result.flags & DBG_DETACH_F_PTRACE_OK)) {
+            if (debug_stop_target_for_teardown(pid, NULL) != 0) {
+                int stop_errno = errno;
+                if (debug_pid_is_gone(pid)) {
+                    debug_detach_mark_target_gone();
+                } else {
+                    g_debug_detach_result.ptrace_rc = -1;
+                    g_debug_detach_result.ptrace_errno = stop_errno;
+                    goto detach_failed;
+                }
+            } else {
+                errno = 0;
+                long ptrace_rc = ptrace_raw(PT_DETACH, pid, NULL, 0);
+                int ptrace_errno = errno;
+                g_debug_detach_result.flags |= DBG_DETACH_F_PTRACE_ATTEMPTED;
+                g_debug_detach_result.ptrace_rc = (int32_t)ptrace_rc;
+                g_debug_detach_result.ptrace_errno = ptrace_errno;
+                if (ptrace_rc == 0) {
+                    g_debug_detach_result.flags |= DBG_DETACH_F_PTRACE_OK;
+                } else if (debug_pid_is_gone(pid)) {
+                    debug_detach_mark_target_gone();
+                }
+            }
+        }
+    }
+
+    if (!debug_detach_result_is_complete(&g_debug_detach_result))
+        goto detach_failed;
+
+    {
+        void *old_cli = curdbgcli;
+        if (dbgfd > 0) close(dbgfd);
+        debug_clear_breakpoint_slots(svc);
+        debug_clear_watchpoint_shadow(svc);
+        g_debug_pending_wait_valid = 0;
+        g_debug_pending_wait_pid = 0;
+        g_debug_pending_wait_status = 0;
+        g_stopgo_resume_signal = 0xFFFFFFFFu;
+        g_stopgo_resume_pid = 0;
+        g_stopgo_last_signal = 0xFFFFFFFFu;
+        g_stopgo_target_pid = 0;
+        g_stopgo_mode = 0;
+        if (old_cli) *(uint32_t *)((char *)old_cli + 8) = 0;
+        curdbgcli = NULL;
+        curdbgctx = NULL;
+        g_debug_attached = 0;
+        g_debug_detach_owned_stop_pid = 0;
+        g_debug_phase = DEBUG_PHASE_DETACHED;
+        if (es.valid) elev_restore(&es);
+        if (out_result) *out_result = g_debug_detach_result;
+        return 0;
+    }
+
+detach_failed:
+    g_debug_phase = DEBUG_PHASE_BROKEN;
+    if (es.valid) elev_restore(&es);
+    if (out_result) *out_result = g_debug_detach_result;
+    return -1;
 }
 
 static const uint32_t k_stopgo_signal_table[3] = { 19u , 17u , 9u  };
@@ -1936,6 +2195,8 @@ int debug_stopgo_handle(int pid, char action) {
     if (g_debug_attached) {
         if (action == 0) {
             if (g_debug_phase == DEBUG_PHASE_RUNNING) {
+                if (g_debug_detach_owned_stop_pid == (uint32_t)pid)
+                    g_debug_detach_owned_stop_pid = 0;
                 scePthreadMutexUnlock(&g_server_mutex);
                 return 0;
             }
@@ -1950,6 +2211,8 @@ int debug_stopgo_handle(int pid, char action) {
             g_stopgo_mode = 2;
         } else if (action == 1) {
             if (g_debug_phase == DEBUG_PHASE_EVENT_STOPPED) {
+                if (g_stopgo_last_signal == 0x11u)
+                    g_debug_detach_owned_stop_pid = (uint32_t)pid;
                 scePthreadMutexUnlock(&g_server_mutex);
                 return 0;
             }
@@ -1974,6 +2237,7 @@ int debug_stopgo_handle(int pid, char action) {
             }
             g_stopgo_last_signal = 0x11;
             g_debug_phase = DEBUG_PHASE_EVENT_STOPPED;
+            g_debug_detach_owned_stop_pid = (uint32_t)pid;
             g_stopgo_mode = 2;
         } else if (action == 2) {
             g_debug_phase = DEBUG_PHASE_DETACHING;
@@ -2042,6 +2306,9 @@ int debug_attach_handle(int fd, struct cmd_packet *packet) {
     }
 
     g_debug_phase = DEBUG_PHASE_ATTACHING;
+    g_debug_detach_owned_stop_pid = 0;
+    debug_detach_result_init(&g_debug_detach_result, ap->pid);
+    g_debug_detach_cleanup_ok = 0;
     DBGCTX()->pid = ap->pid;
     DBGCTX()->dbgfd = -1;
 
@@ -2106,10 +2373,169 @@ int debug_attach_handle(int fd, struct cmd_packet *packet) {
     return 0;
 }
 
-int debug_detach_handle(int fd, struct cmd_packet *packet) {
-    (void)packet;
-    debug_full_teardown(curdbgctx);
+static int debug_detach_request_authorized(unsigned char client_idx) {
+    if (!curdbgcli) return !g_debug_attached
+        && debug_detach_result_is_complete(&g_debug_detach_result);
+    struct server_client *owner = (struct server_client *)curdbgcli;
+    if (client_idx < 12 && owner == &g_clients[client_idx]) return 1;
+    return owner->fd < 0
+        && (g_debug_phase == DEBUG_PHASE_BROKEN
+            || g_debug_phase == DEBUG_PHASE_DETACHING);
+}
+
+static int debug_detach_handle(int fd, unsigned char client_idx) {
+    if (!debug_detach_request_authorized(client_idx)) {
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+    struct cmd_debug_detach_result result;
+    (void)debug_full_teardown(curdbgctx, &result);
+    /* Preserve legacy framing and acknowledgement semantics. It is not
+       evidence of verified teardown; new clients must use the v1 command. */
     net_send_int32(fd, CMD_SUCCESS);
+    return 0;
+}
+
+static int debug_detach_verified_handle(int fd, unsigned char client_idx) {
+    struct cmd_debug_detach_result result;
+    memset(&result, 0, sizeof(result));
+    debug_detach_result_init(&result, 0);
+
+    if (!debug_detach_request_authorized(client_idx)) {
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+
+    void *owner = curdbgcli;
+    if (curdbgctx) {
+        (void)debug_full_teardown(curdbgctx, &result);
+    } else {
+        result = g_debug_detach_result;
+    }
+    if (!curdbgctx && owner) {
+        /* A disconnected owner is retained after failed cleanup. Release its
+           slot only after a later client completes the verified detach. */
+        debug_release_quarantined_client(owner);
+    }
+    /* CMD_SUCCESS only indicates that a result record follows. The caller
+       must inspect the version, PID, flags and syscall return codes. */
+    net_send_int32(fd, CMD_SUCCESS);
+    return net_send_all(fd, &result, sizeof(result)) < 0 ? 1 : 0;
+}
+
+static int debug_stopped_session_authorized(uint32_t pid,
+                                                    unsigned char client_idx) {
+    if (!debug_detach_request_authorized(client_idx) || !curdbgctx)
+        return 0;
+    return debug_stopped_session_is_owned(
+        g_debug_attached,
+        (uint32_t)g_debug_phase,
+        (uint32_t)DEBUG_PHASE_EVENT_STOPPED,
+        (uint32_t)DBGCTX()->pid,
+        pid,
+        g_debug_detach_owned_stop_pid,
+        g_stopgo_last_signal);
+}
+
+static int debug_validate_stopped_handle(
+    int fd, struct cmd_packet *packet, unsigned char client_idx) {
+    if (!packet || !packet->data ||
+        packet->datalen != sizeof(struct cmd_debug_validate_stopped_packet)) {
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+    const struct cmd_debug_validate_stopped_packet *vp =
+        (const struct cmd_debug_validate_stopped_packet *)packet->data;
+    net_send_int32(fd, debug_stopped_session_authorized(vp->pid, client_idx)
+                       ? CMD_SUCCESS : CMD_ERROR);
+    return 0;
+}
+
+static int debug_proc_alloc_stopped_handle(
+    int fd, struct cmd_packet *packet, unsigned char client_idx) {
+    if (!packet || !packet->data ||
+        packet->datalen != CMD_DEBUG_PROC_ALLOC_STOPPED_PACKET_SIZE) {
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+    const struct cmd_debug_proc_alloc_stopped_packet *ap =
+        (const struct cmd_debug_proc_alloc_stopped_packet *)packet->data;
+    if (!debug_stopped_session_authorized(ap->pid, client_idx) ||
+        ap->length == 0u ||
+        ap->length > (16ULL * 1024ULL * 1024ULL)) {
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+
+    uint64_t address = 0u;
+    int rc = sys_proc_alloc_stopped(ap->pid, ap->length, &address);
+    if (rc != 0 || address == 0u) {
+        if (rc == -2) g_debug_phase = DEBUG_PHASE_BROKEN;
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+
+    net_send_int32(fd, CMD_SUCCESS);
+    return net_send_all(fd, &address, sizeof(address)) < 0 ? 1 : 0;
+}
+
+static int debug_proc_read_stopped_handle(
+    int fd, struct cmd_packet *packet, unsigned char client_idx) {
+    if (!packet || !packet->data ||
+        packet->datalen != CMD_DEBUG_PROC_READ_STOPPED_PACKET_SIZE) {
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+
+    const struct cmd_debug_proc_read_stopped_packet *rp =
+        (const struct cmd_debug_proc_read_stopped_packet *)packet->data;
+    if (rp->length == 0u ||
+        rp->length > CMD_DEBUG_PROC_READ_STOPPED_MAX ||
+        !debug_stopped_session_authorized(rp->pid, client_idx)) {
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+
+    uint8_t *bytes = (uint8_t *)malloc(rp->length);
+    if (!bytes) {
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+    int read_rc = proc_read_mem_status(rp->pid, rp->address,
+                                       rp->length, bytes);
+    if (read_rc != 0) {
+        free(bytes);
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+
+    net_send_int32(fd, CMD_SUCCESS);
+    int send_rc = net_send_all(fd, bytes, (int)rp->length);
+    free(bytes);
+    return send_rc < 0 ? 1 : 0;
+}
+
+static int debug_proc_write_stopped_handle(
+    int fd, struct cmd_packet *packet, unsigned char client_idx) {
+    if (!packet || !packet->data ||
+        packet->datalen < CMD_DEBUG_PROC_WRITE_STOPPED_HEADER_SIZE) {
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+    const struct cmd_debug_proc_write_stopped_packet *wp =
+        (const struct cmd_debug_proc_write_stopped_packet *)packet->data;
+    if (wp->length == 0u || wp->length > CMD_DEBUG_PROC_WRITE_STOPPED_MAX ||
+        packet->datalen != CMD_DEBUG_PROC_WRITE_STOPPED_HEADER_SIZE + wp->length ||
+        !debug_stopped_session_authorized(wp->pid, client_idx)) {
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+
+    const uint8_t *bytes =
+        (const uint8_t *)packet->data + CMD_DEBUG_PROC_WRITE_STOPPED_HEADER_SIZE;
+    int rc = proc_write_mem_debug_stopped(wp->pid, wp->address,
+                                          wp->length, bytes);
+    net_send_int32(fd, rc == 0 ? CMD_SUCCESS : CMD_ERROR);
     return 0;
 }
 
@@ -2765,6 +3191,9 @@ static void debug_handle_breakpoint_resume(void) {
         || (sig == 0 && continue_rc == -1 && continue_errno == 16))
         ? DEBUG_PHASE_RUNNING
         : DEBUG_PHASE_BROKEN;
+    if (g_debug_phase == DEBUG_PHASE_RUNNING
+        && g_debug_detach_owned_stop_pid == (uint32_t)pid)
+        g_debug_detach_owned_stop_pid = 0;
 
     g_stopgo_resume_signal = 0xFFFFFFFFu;
     g_stopgo_resume_pid  = 0;
@@ -2785,7 +3214,7 @@ static int dispatch_one_debug_event(int debug_pid, int status) {
 
     if (sig == 9) {
         int dead_pid = debug_pid;
-        debug_full_teardown(curdbgctx);
+        (void)debug_full_teardown(curdbgctx, NULL);
         ptrace_raw(PT_CONTINUE, dead_pid, (void *)1, 9);
         DDE_RETURN(2);
     }
@@ -3233,6 +3662,11 @@ static int dispatch_one_debug_event(int debug_pid, int status) {
 }
 
 int dispatch_debug_events(void) {
+    /* A failed verified-detach stays attached for recovery, but normal event
+       polling must not race a partially completed teardown. */
+    if (!g_debug_attached || g_debug_phase == DEBUG_PHASE_BROKEN
+        || g_debug_phase == DEBUG_PHASE_DETACHING)
+        return 0;
     debug_handle_breakpoint_resume();
 
     struct { uint64_t tv_sec; uint64_t tv_usec; } now = {0,0};
@@ -3292,11 +3726,16 @@ int dispatch_debug_events(void) {
     return taken == 1 ? 1 : 0;
 }
 
-int debug_handle(int fd, struct cmd_packet *packet) {
+int debug_handle(int fd, struct cmd_packet *packet, unsigned char client_idx) {
     switch (packet->cmd) {
     case 0xBDBB0500u: return debug_process_stop_handle(fd, packet);
     case 0xBDBB0001u: return debug_attach_handle(fd, packet);
-    case 0xBDBB0002u: return debug_detach_handle(fd, packet);
+    case 0xBDBB0002u: return debug_detach_handle(fd, client_idx);
+    case CMD_DEBUG_DETACH_VERIFIED: return debug_detach_verified_handle(fd, client_idx);
+    case CMD_DEBUG_PROC_ALLOC_STOPPED: return debug_proc_alloc_stopped_handle(fd, packet, client_idx);
+    case CMD_DEBUG_PROC_READ_STOPPED: return debug_proc_read_stopped_handle(fd, packet, client_idx);
+    case CMD_DEBUG_PROC_WRITE_STOPPED: return debug_proc_write_stopped_handle(fd, packet, client_idx);
+    case CMD_DEBUG_VALIDATE_STOPPED: return debug_validate_stopped_handle(fd, packet, client_idx);
     case 0xBDBB0003u: return debug_set_breakpoint_handle(fd, packet);
     case 0xBDBB0004u: return debug_set_watchpoint_handle(fd, packet);
     case 0xBDBB0005u: return debug_get_thread_list_handle(fd, packet);

@@ -462,6 +462,38 @@ struct cmd_proc_info_response {
 } __attribute__((packed));
 
 #define CMD_DEBUG_ATTACH        0xBDBB0001u
+#define CMD_DEBUG_DETACH_VERIFIED 0xBDBB0014u
+/* Allocate/write target memory only inside the active debugger-owned SIGSTOP transaction. */
+#define CMD_DEBUG_PROC_ALLOC_STOPPED 0xBDBB0015u
+#define CMD_DEBUG_PROC_WRITE_STOPPED 0xBDBB0016u
+#define CMD_DEBUG_VALIDATE_STOPPED 0xBDBB0017u
+#define CMD_DEBUG_PROC_READ_STOPPED 0xBDBB0018u
+#define CMD_DEBUG_PROC_READ_STOPPED_MAX 0x10000u
+#define CMD_DEBUG_PROC_WRITE_STOPPED_MAX 0x40000u
+#define CMD_DEBUG_DETACH_RESULT_MAGIC 0x31564447u /* GVD1 */
+#define CMD_DEBUG_DETACH_RESULT_VERSION 1u
+#define CMD_DEBUG_DETACH_RESULT_SIZE 32u
+#define DBG_DETACH_F_RESUME_ATTEMPTED 0x00000001u
+#define DBG_DETACH_F_RESUME_OK        0x00000002u
+#define DBG_DETACH_F_PTRACE_ATTEMPTED 0x00000004u
+#define DBG_DETACH_F_PTRACE_OK        0x00000008u
+#define DBG_DETACH_F_TARGET_GONE      0x00000010u
+#define DBG_DETACH_F_KNOWN_MASK       0x0000001Fu
+
+struct cmd_debug_detach_result {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t flags;
+    uint32_t pid;
+    int32_t  resume_rc;
+    int32_t  resume_errno;
+    int32_t  ptrace_rc;
+    int32_t  ptrace_errno;
+} __attribute__((packed));
+
+_Static_assert(sizeof(struct cmd_debug_detach_result) == CMD_DEBUG_DETACH_RESULT_SIZE,
+               "verified detach result wire size changed");
 #define CMD_DEBUG_SET_BREAKPOINT 0xBDBB0003u
 #define CMD_DEBUG_SET_WATCHPOINT 0xBDBB0004u
 
@@ -490,5 +522,28 @@ struct cmd_debug_attach_packet {
     uint32_t pid;
 } __attribute__((packed));
 #define CMD_DEBUG_ATTACH_PACKET_SIZE 4
+
+
+struct cmd_debug_validate_stopped_packet { uint32_t pid; } __attribute__((packed));
+struct cmd_debug_proc_alloc_stopped_packet {
+    uint32_t pid;
+    uint64_t length;
+} __attribute__((packed));
+#define CMD_DEBUG_PROC_ALLOC_STOPPED_PACKET_SIZE 12u
+
+struct cmd_debug_proc_read_stopped_packet {
+    uint32_t pid;
+    uint64_t address;
+    uint32_t length;
+} __attribute__((packed));
+#define CMD_DEBUG_PROC_READ_STOPPED_PACKET_SIZE 16u
+
+struct cmd_debug_proc_write_stopped_packet {
+    uint32_t pid;
+    uint64_t address;
+    uint32_t length;
+} __attribute__((packed));
+#define CMD_DEBUG_PROC_WRITE_STOPPED_HEADER_SIZE 16u
+
 
 #endif

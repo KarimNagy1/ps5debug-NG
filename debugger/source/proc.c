@@ -562,6 +562,16 @@ int proc_write_mem(uint32_t pid, uint64_t addr, uint64_t len, const void *buf) {
     return proc_write_mem_status(pid, addr, len, buf);
 }
 
+/* Called only by the BDBB stopped-session handler after exact owner/PID/phase
+   validation. Reuses the normal bounded write policy and never resumes target. */
+int proc_write_mem_debug_stopped(uint32_t pid, uint64_t address,
+                                 uint32_t length, const void *data) {
+    if ((int32_t)pid <= 0 || !data || length == 0u)
+        return 1;
+    return proc_write_mem_status(pid, address, length, data)
+           == PROC_WRITE_STATUS_OK ? 0 : 1;
+}
+
 int proc_read_handle(int fd, struct cmd_packet *packet) {
     struct cmd_proc_read_packet *rp = (struct cmd_proc_read_packet *)packet->data;
     if (!rp) {

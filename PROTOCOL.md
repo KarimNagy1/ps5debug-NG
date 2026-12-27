@@ -1206,6 +1206,14 @@ All structs are `__attribute__((packed))`; most are defined in
 | `cmd_console_print_packet` (in `console.c`)  | 4 | `u32 length;`                                                          |
 | `cmd_console_notify_packet` (in `console.c`) | 8 | `u32 messageType; u32 length;`                                         |
 
+## 2.2a Verified debugger detach (additive protocol v1)
+
+- `CMD_DEBUG_DETACH_VERIFIED = 0xBDBB0014`.
+- Request body: none.
+- Response framing: status word followed by exactly 32 raw bytes of `struct cmd_debug_detach_result`. The status word acknowledges the result-record phase only; it is not itself evidence of successful teardown.
+- Record fields, offsets, flags, and acceptance rules are defined in [docs/VERIFIED_DEBUGGER_DETACH.md](docs/VERIFIED_DEBUGGER_DETACH.md) and `common/include/protocol.h`.
+- The legacy `CMD_DEBUG_DETACH = 0xBDBB0002` remains unchanged.
+
 ## 6. Response packet appendix
 
 | Struct                                  | Size | Fields                                                                    |
@@ -1360,3 +1368,14 @@ Documented so a developer does not mistake them for bugs:
 Line numbers cite the sources as of this writing
 and may drift; the source under `common/include/protocol.h`,
 `debugger/source/`, and `common/source/` is the authoritative reference.*
+
+
+---
+
+## 10. Verified debugger detach extension (branch addendum)
+
+The additive command `CMD_DEBUG_DETACH_VERIFIED` (`0xBDBB0014`) returns a normal bit-swapped `CMD_SUCCESS` status word followed by exactly 32 raw bytes of `struct cmd_debug_detach_result`. The status word only indicates that the record follows; the record flags and return codes determine whether a live detach succeeded. The record layout and lifecycle rules are documented in `docs/VERIFIED_DEBUGGER_DETACH.md`.
+
+The legacy `CMD_DEBUG_DETACH` (`0xBDBB0002`) retains its historical status-word acknowledgement for compatibility and remains unverified. New clients must use the versioned command and must not fall back to the legacy acknowledgement.
+
+This addendum describes the working branch only. The payload release version remains unchanged until the PS5 payload build and hardware validation are complete.

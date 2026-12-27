@@ -61,14 +61,26 @@ static uint8_t rpc_wait_signal(int status)
 }
 
 extern void *g_debug_arbiter_mutex;
+extern volatile uint32_t g_debug_detach_rpc_allowed;
 static int   g_rpc_arbiter_held = 0;
+static int   g_rpc_arbiter_borrowed = 0;
 static int   g_rpc_debug_target = 0;
 static int   g_rpc_broken = 0;
 
 static void rpc_arbiter_lock(void)
 {
     if (!g_rpc_arbiter_held) {
-        scePthreadMutexLock(&g_debug_arbiter_mutex);
+        /* Debugger commands and disconnect cleanup already own the arbiter
+           before entering debug_full_teardown(). The narrowly scoped detach
+           mprotect RPC borrows that ownership instead of recursively locking
+           the non-recursive mutex. */
+        if (g_debug_phase == DEBUG_PHASE_DETACHING
+            && g_debug_detach_rpc_allowed) {
+            g_rpc_arbiter_borrowed = 1;
+        } else {
+            scePthreadMutexLock(&g_debug_arbiter_mutex);
+            g_rpc_arbiter_borrowed = 0;
+        }
         g_rpc_arbiter_held = 1;
     }
 }
@@ -77,7 +89,9 @@ static void rpc_arbiter_unlock(void)
 {
     if (g_rpc_arbiter_held) {
         g_rpc_arbiter_held = 0;
-        scePthreadMutexUnlock(&g_debug_arbiter_mutex);
+        if (!g_rpc_arbiter_borrowed)
+            scePthreadMutexUnlock(&g_debug_arbiter_mutex);
+        g_rpc_arbiter_borrowed = 0;
     }
     g_rpc_debug_target = 0;
     g_rpc_broken = 0;
@@ -321,8 +335,11 @@ int proc_rpc_stop_target(int wpid)
         if (target_pid == wpid) {
             /* A debugger-visible stop belongs to the client. Continuing it here
                would consume the breakpoint event and briefly run the game behind
-               the UI. Only a target known to be RUNNING may be borrowed for RPC. */
-            if (g_debug_phase != DEBUG_PHASE_RUNNING) {
+               the UI. During checked detach cleanup, the teardown owner may
+               borrow only its own target for the existing mprotect RPC path. */
+            if (g_debug_phase != DEBUG_PHASE_RUNNING
+                && !(g_debug_phase == DEBUG_PHASE_DETACHING
+                     && g_debug_detach_rpc_allowed)) {
                 rpc_arbiter_unlock();
                 return PROC_RPC_ERR_DEBUG_STATE;
             }
@@ -414,7 +431,9 @@ int proc_detach_or_stop(int pid)
         resume_app_via_self_id(pid);
         int rc = (int)ptrace_elev(7, pid, (void *)1, 0);
         int failed = g_rpc_broken || rc != 0;
-        g_debug_phase = failed ? DEBUG_PHASE_BROKEN : DEBUG_PHASE_RUNNING;
+        g_debug_phase = failed ? DEBUG_PHASE_BROKEN
+                                : (g_debug_detach_rpc_allowed
+                                   ? DEBUG_PHASE_DETACHING : DEBUG_PHASE_RUNNING);
         rpc_arbiter_unlock();
         return failed ? -1 : 0;
     }
@@ -630,6 +649,42 @@ int sys_proc_alloc(uint32_t pid, void **out_addr_ptr, uint64_t length)
     void *final = *out_addr_ptr;
     uint64_t a = (uint64_t)final - 1;
     if (a > 0xfffffffffffffffdull) return -1;
+    return 0;
+}
+
+/*
+ * Allocate executable target memory inside the caller's already-owned
+ * debugger stop. Unlike sys_proc_alloc(), this path MUST NOT invoke
+ * proc_rpc_stop_target() or proc_detach_or_stop(): the outer verified
+ * debugger session remains responsible for the sole resume/detach.
+ *
+ * Returns 0 on success, -1 for invalid arguments and -2 when the remote
+ * syscall/mapping operation fails. The caller must treat -2 as an uncertain
+ * remote transaction and proceed directly to verified teardown.
+ */
+int sys_proc_alloc_stopped(uint32_t pid, uint64_t length, uint64_t *out_addr)
+{
+    if ((int32_t)pid <= 0 || !out_addr || length == 0u
+        || length > UINT64_MAX - 0x3fffull)
+        return -1;
+
+    length = (length + 0x3fffull) & ~0x3fffull;
+    if (length == 0u || length > (16ULL * 1024ULL * 1024ULL))
+        return -1;
+
+    void *result = freebsd_mmap((unsigned long)pid, (void *)(uintptr_t)0x4000u,
+                                (unsigned long)length, 7, 0x1002, -1, 0);
+    if ((intptr_t)result == -1 || (uintptr_t)result < 0x4000u) {
+        return -2;
+    }
+
+    /* Preserve the permission/cache preparation used by the normal allocator.
+       Both operations stay within the existing stopped transaction. */
+    (void)kernel_mprotect((pid_t)pid, (intptr_t)result, (size_t)length, 7);
+    (void)proc_call_remote_sys((int)pid, 203,
+                               (long)(intptr_t)result, (long)length);
+
+    *out_addr = (uint64_t)(uintptr_t)result;
     return 0;
 }
 

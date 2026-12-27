@@ -1,0 +1,95 @@
+name: PS5 debugger payload build
+
+on:
+  push:
+    branches:
+      - feature/verified-debugger-detach-v1
+    paths:
+      - "build.sh"
+      - "common/**"
+      - "debugger/**"
+      - "installer/**"
+      - "ps5-payload-sdk/**"
+      - ".github/workflows/ps5-payload-build.yml"
+  pull_request:
+    branches:
+      - master
+    paths:
+      - "build.sh"
+      - "common/**"
+      - "debugger/**"
+      - "installer/**"
+      - "ps5-payload-sdk/**"
+      - ".github/workflows/ps5-payload-build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-ps5-payload:
+    name: Build PS5 debugger and installer ELF
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install pinned LLVM toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          wget -q https://apt.llvm.org/llvm.sh -O /tmp/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 18
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld-18 llvm-18-dev
+          clang-18 --version | head -n 1 | grep -F "18.1.8"
+          ld.lld-18 --version | head -n 1 | grep -F "LLD 18.1.8"
+          llvm-config-18 --version | grep -Fx "18.1.8"
+
+      - name: Verify checkout symlinks and toolchain host
+        shell: bash
+        run: |
+          set -euo pipefail
+          . /etc/os-release
+          test "$ID" = ubuntu
+          test "$VERSION_ID" = "22.04"
+          # build.sh is intentionally tracked as mode 100644; invoke it with bash.
+          test -f build.sh
+          bash -n build.sh
+          test -f ps5-payload-sdk/Makefile
+          git config --get core.symlinks || true
+          # The project's own verify_sdk_links() checks the exact tracked
+          # symlink targets before the SDK or payload build begins.
+
+      - name: Run verified-detach contract tests
+        run: bash tests/run_verified_detach_contract_tests.sh
+
+      - name: Build debugger and installer
+        env:
+          WRITE_DIAG: "0"
+          WRITE_PATH: "0"
+        run: bash ./build.sh
+
+      - name: Validate and checksum test payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s ps5debug-NG.elf
+          file ps5debug-NG.elf
+          readelf -hW ps5debug-NG.elf
+          sha256sum ps5debug-NG.elf | tee SHA256SUMS.txt
+          stat -c "payload_bytes=%s" ps5debug-NG.elf
+
+      - name: Upload test-stage payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ps5debug-NG-verified-detach-v1-test-stage
+          path: |
+            ps5debug-NG.elf
+            SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
