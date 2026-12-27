@@ -51,12 +51,12 @@ Cleanup has no separate wire flag in v1. The server enforces the ordering invari
 The teardown engine tracks completed stages for the single active debugger session:
 
 1. Restore saved software-breakpoint bytes and verify them by reading them back.
-2. Sweep and stop the target, then fail closed if breakpoint-related thread state cannot be verified.
-3. Restore software page guards and hardware debug registers, checking failures rather than clearing state unconditionally.
-4. Call the application-resume API and record its return code/errno.
-5. Call kernel `PT_DETACH` and record its return code/errno.
+2. Sweep and stop the target, then fail closed if breakpoint-related thread state cannot be verified. Execution-watchpoint saved-byte state is retained until this entire cleanup stage commits, so a failed LWP sweep can safely retry the same address.
+3. Restore software page guards and hardware debug registers, checking failures rather than clearing state unconditionally. The existing remote-`mprotect` path is allowed only for the attached PID during this cleanup window; after each RPC, the debugger phase returns to `DETACHING`.
+4. Call the application-resume API and record its return code/errno. A failed resume blocks the final ptrace detach; a later attempt retries resume first.
+5. Call kernel `PT_DETACH` only after application resume has returned success, and record its return code/errno.
 
-Successful stages are retained across retries. If cleanup fails, resume and detach are not attempted. If resume succeeds but `PT_DETACH` fails, the next attempt does not repeat resume. The server does not clear `g_debug_attached`, owner pointers, callback socket, breakpoint/watchpoint state, or the owner client slot on partial failure. It marks the session broken and suspends normal debug-event polling.
+Successful stages are retained across retries. If cleanup fails, resume and detach are not attempted. If resume fails, `PT_DETACH` is not attempted. If resume succeeds but `PT_DETACH` fails, the next attempt does not repeat resume. The server does not clear `g_debug_attached`, owner pointers, callback socket, breakpoint/watchpoint state, or the owner client slot on partial failure. It marks the session broken and suspends normal debug-event polling.
 
 If the owner connection closes while teardown is incomplete, its client slot and debugger context remain quarantined. Another connected client can issue the verified command to retry; the slot is released only after the session reaches a terminal server-cleanup outcome. The per-slot `g_client_free_active` guard prevents a recovery request from clearing or reusing a slot while its original `free_client()` thread is still unwinding. The failed-disconnect path rechecks slot state while clearing that guard, so a recovery that completes in the unlock-to-return window does not leave a permanently occupied slot. Completed results are cached until the next attach, allowing a lost response to be retrieved without redoing the operation.
 
