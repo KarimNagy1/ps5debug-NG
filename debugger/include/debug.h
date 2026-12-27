@@ -5,10 +5,9 @@
 
 struct cmd_packet;
 
-int debug_handle(int fd, struct cmd_packet *packet);
+int debug_handle(int fd, struct cmd_packet *packet, unsigned char client_idx);
 
 int debug_attach_handle(int fd, struct cmd_packet *packet);
-int debug_detach_handle(int fd, struct cmd_packet *packet);
 int debug_set_breakpoint_handle(int fd, struct cmd_packet *packet);
 int debug_set_watchpoint_handle(int fd, struct cmd_packet *packet);
 int debug_get_thread_list_handle(int fd, struct cmd_packet *packet);
