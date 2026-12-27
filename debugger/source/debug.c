@@ -2099,14 +2099,14 @@ int debug_full_teardown(void *svc,
         curdbgctx = NULL;
         g_debug_attached = 0;
         g_debug_phase = DEBUG_PHASE_DETACHED;
-        elev_restore(&es);
+        if (es.valid) elev_restore(&es);
         if (out_result) *out_result = g_debug_detach_result;
         return 0;
     }
 
 detach_failed:
     g_debug_phase = DEBUG_PHASE_BROKEN;
-    elev_restore(&es);
+    if (es.valid) elev_restore(&es);
     if (out_result) *out_result = g_debug_detach_result;
     return -1;
 }
