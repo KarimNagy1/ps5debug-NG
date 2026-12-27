@@ -1368,3 +1368,14 @@ Documented so a developer does not mistake them for bugs:
 Line numbers cite the sources as of this writing
 and may drift; the source under `common/include/protocol.h`,
 `debugger/source/`, and `common/source/` is the authoritative reference.*
+
+
+---
+
+## 10. Verified debugger detach extension (branch addendum)
+
+The additive command `CMD_DEBUG_DETACH_VERIFIED` (`0xBDBB0014`) returns exactly one 32-byte `struct cmd_debug_detach_result` and no status word. It is defined in `common/include/protocol.h`; the field offsets, flag meanings, completion rule and retry/ownership behavior are documented in `docs/VERIFIED_DETACH_V1.md`.
+
+The legacy `CMD_DEBUG_DETACH` (`0xBDBB0002`) remains available, but now returns `CMD_ERROR` when the same verified completion criteria are not met. Clients that need explicit failure details should use the new command and validate the complete 32-byte record rather than treating a socket reply or legacy acknowledgement as proof of detach.
+
+This addendum describes the working branch only. The payload release version remains unchanged until the PS5 payload build and hardware validation are complete.
