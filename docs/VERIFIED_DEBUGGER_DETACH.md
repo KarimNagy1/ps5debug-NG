@@ -52,7 +52,7 @@ The teardown engine tracks completed stages for the single active debugger sessi
 
 1. Restore saved software-breakpoint bytes and verify them by reading them back.
 2. Sweep and stop the target, then fail closed if breakpoint-related thread state cannot be verified. Execution-watchpoint saved-byte state is retained until this entire cleanup stage commits, so a failed LWP sweep can safely retry the same address.
-3. Restore software page guards and hardware debug registers, checking failures rather than clearing state unconditionally. The existing remote-`mprotect` path is allowed only for the attached PID during this cleanup window; after each RPC, the debugger phase returns to `DETACHING`.
+3. Restore software page guards and hardware debug registers, checking failures rather than clearing state unconditionally. The existing remote-`mprotect` path is allowed only for the attached PID during this cleanup window; it borrows the teardown thread's already-held debugger-arbiter ownership instead of recursively locking the non-recursive mutex, and after each RPC the debugger phase returns to `DETACHING`.
 4. Call the application-resume API and record its return code/errno. A failed resume blocks the final ptrace detach; a later attempt retries resume first.
 5. Call kernel `PT_DETACH` only after application resume has returned success, and record its return code/errno.
 
