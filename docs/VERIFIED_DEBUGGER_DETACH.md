@@ -1,6 +1,6 @@
 # ps5debug-NG verified-detach protocol contract
 
-Status: **server implementation is committed on `feature/verified-debugger-detach-v1`; host contract tests are present. Full PS5 payload compilation and hardware acceptance are still pending.**
+Status: **server implementation, host contract tests, and full PS5 debugger/installer payload compilation have passed CI on `feature/verified-debugger-detach-v1`. Controlled PS5 hardware acceptance remains pending.**
 
 This extension is required before ModestDresser's 01.003.001 stopped-process four-site transaction may report that the title was safely resumed and detached. The legacy `CMD_DEBUG_DETACH` acknowledgement remains unverified.
 
@@ -64,6 +64,14 @@ If the owner connection closes while teardown is incomplete, its client slot and
 
 `CMD_DEBUG_DETACH = 0xBDBB0002` retains its historical status-word framing and acknowledgement semantics for existing clients. Its `CMD_SUCCESS` must **never** be interpreted as verified teardown. New clients must use `CMD_DEBUG_DETACH_VERIFIED`; they must not fall back to the legacy command when the new opcode is unsupported.
 
-## Validation scope
+## Validation scope and latest CI
 
-`tests/run_verified_detach_contract_tests.sh` checks the 32-byte field layout, malformed-result rejection, the live-detach acceptance rule, target-gone handling and retry-stage policy. These host tests validate the wire contract only. They do not replace a full PS5 debugger/installer payload build or controlled console validation.
+The latest server-source revision was built by both the push and draft-PR workflows on Ubuntu 22.04 with Clang/LLD 18.1.8:
+
+- Draft PR workflow: [run 52038265879](https://github.com/KarimNagy1/ps5debug-NG/actions/runs/52038265879) — **passed**.
+- The contract runner reported `verified detach contract: 4 groups passed` under AddressSanitizer and UndefinedBehaviorSanitizer.
+- Debugger and installer PS5 ELF compiled and passed `file` / `readelf` validation: **4,076,024 bytes**.
+- ELF SHA-256: `992c63c4cbed76626b9297e9a1a38562ccafc0e269d4297ffff986854430bab2`.
+- Test-stage artifact: [artifact 17947327734](https://github.com/KarimNagy1/ps5debug-NG/actions/runs/52038265879/artifacts/17947327734); ZIP SHA-256 `5885a536b11105f35289f0bc3d9b42eb204b29d19a07f5aa44636e3037b8fa75`; expiry 2027-01-10.
+
+These results prove source-level contract tests and payload compilation only. **No live PS5 debugger attach/detach, application-resume, retry/disconnect-recovery, or GTA VI gameplay acceptance has been performed.** The artifact is test-stage, not a validated debugger release.
