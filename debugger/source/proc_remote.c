@@ -63,13 +63,24 @@ static uint8_t rpc_wait_signal(int status)
 extern void *g_debug_arbiter_mutex;
 extern volatile uint32_t g_debug_detach_rpc_allowed;
 static int   g_rpc_arbiter_held = 0;
+static int   g_rpc_arbiter_borrowed = 0;
 static int   g_rpc_debug_target = 0;
 static int   g_rpc_broken = 0;
 
 static void rpc_arbiter_lock(void)
 {
     if (!g_rpc_arbiter_held) {
-        scePthreadMutexLock(&g_debug_arbiter_mutex);
+        /* Debugger commands and disconnect cleanup already own the arbiter
+           before entering debug_full_teardown(). The narrowly scoped detach
+           mprotect RPC borrows that ownership instead of recursively locking
+           the non-recursive mutex. */
+        if (g_debug_phase == DEBUG_PHASE_DETACHING
+            && g_debug_detach_rpc_allowed) {
+            g_rpc_arbiter_borrowed = 1;
+        } else {
+            scePthreadMutexLock(&g_debug_arbiter_mutex);
+            g_rpc_arbiter_borrowed = 0;
+        }
         g_rpc_arbiter_held = 1;
     }
 }
@@ -78,7 +89,9 @@ static void rpc_arbiter_unlock(void)
 {
     if (g_rpc_arbiter_held) {
         g_rpc_arbiter_held = 0;
-        scePthreadMutexUnlock(&g_debug_arbiter_mutex);
+        if (!g_rpc_arbiter_borrowed)
+            scePthreadMutexUnlock(&g_debug_arbiter_mutex);
+        g_rpc_arbiter_borrowed = 0;
     }
     g_rpc_debug_target = 0;
     g_rpc_broken = 0;
