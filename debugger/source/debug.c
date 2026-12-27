@@ -13,6 +13,8 @@
 volatile uint32_t g_debug_fast_poll;
 struct cmd_debug_detach_result g_debug_detach_result;
 static uint32_t g_debug_detach_cleanup_ok;
+/* PID stopped explicitly by CMD_DEBUG_PROCESS_STOP; retained across retries. */
+static uint32_t g_debug_detach_owned_stop_pid;
 volatile uint32_t g_debug_detach_rpc_allowed;
 
 struct server_client {
@@ -1792,6 +1794,7 @@ static int debug_pid_is_gone(int pid) {
 
 static void debug_detach_mark_target_gone(void) {
     g_debug_detach_result.flags |= DBG_DETACH_F_TARGET_GONE;
+    g_debug_detach_owned_stop_pid = 0;
     g_debug_detach_cleanup_ok = 1;
     if (!(g_debug_detach_result.flags & DBG_DETACH_F_RESUME_OK)) {
         g_debug_detach_result.resume_rc = -1;
@@ -1977,10 +1980,24 @@ int debug_full_teardown(void *svc,
         || g_debug_detach_result.pid != (uint32_t)pid) {
         debug_detach_result_init(&g_debug_detach_result, (uint32_t)pid);
         g_debug_detach_cleanup_ok = 0;
+        g_debug_detach_owned_stop_pid = 0;
     }
+
+    /* Capture the explicit SIGSTOP before changing the phase to DETACHING.
+       Keep the marker when teardown is partial so a retry does not call
+       sceApplicationContinue() against an already ptrace-stopped title. */
+    if (g_debug_phase == DEBUG_PHASE_EVENT_STOPPED
+        && g_stopgo_target_pid == (uint32_t)pid
+        && g_stopgo_last_signal == 0x11u) {
+        g_debug_detach_owned_stop_pid = (uint32_t)pid;
+    }
+    const bool release_owned_stop_with_ptrace =
+        debug_detach_owned_stop_matches(
+            g_debug_detach_owned_stop_pid, (uint32_t)pid);
 
     if (!g_debug_attached) {
         if (debug_detach_result_is_complete(&g_debug_detach_result)) {
+            g_debug_detach_owned_stop_pid = 0;
             if (out_result) *out_result = g_debug_detach_result;
             return 0;
         }
@@ -2054,7 +2071,33 @@ int debug_full_teardown(void *svc,
         }
     }
 
-    if (!(g_debug_detach_result.flags & DBG_DETACH_F_TARGET_GONE)) {
+    if (!(g_debug_detach_result.flags & DBG_DETACH_F_TARGET_GONE)
+        && release_owned_stop_with_ptrace) {
+        /* CMD_DEBUG_PROCESS_STOP already left this PID in a ptrace wait-stop.
+           sceApplicationContinue() is not the right release API for this state
+           (it can return EBUSY); PT_DETACH atomically resumes and detaches. */
+        if (debug_stop_target_for_teardown(pid, NULL) != 0) {
+            int stop_errno = errno;
+            if (debug_pid_is_gone(pid)) {
+                debug_detach_mark_target_gone();
+            } else {
+                g_debug_detach_result.ptrace_rc = -1;
+                g_debug_detach_result.ptrace_errno = stop_errno;
+                goto detach_failed;
+            }
+        } else {
+            errno = 0;
+            long ptrace_rc = ptrace_raw(PT_DETACH, pid, NULL, 0);
+            int ptrace_errno = errno;
+            debug_detach_result_record_ptrace_release(
+                &g_debug_detach_result, (int32_t)ptrace_rc,
+                (int32_t)ptrace_errno);
+            if (ptrace_rc != 0 && debug_pid_is_gone(pid))
+                debug_detach_mark_target_gone();
+        }
+    } else if (!(g_debug_detach_result.flags & DBG_DETACH_F_TARGET_GONE)) {
+        /* Normal debugger sessions still require application resume before
+           the server performs its stop-and-PT_DETACH sequence. */
         if (!(g_debug_detach_result.flags & DBG_DETACH_F_RESUME_OK)) {
             g_debug_detach_result.flags |= DBG_DETACH_F_RESUME_ATTEMPTED;
             int resume_rc = -1, resume_errno = 0, reacquire_errno = 0;
@@ -2075,8 +2118,7 @@ int debug_full_teardown(void *svc,
             }
             if (resume_status != 0
                 && !(g_debug_detach_result.flags & DBG_DETACH_F_TARGET_GONE)) {
-                /* Never detach ptrace while the title may still be suspended.
-                   Retain the session and retry the application-resume stage. */
+                /* Retain the session and retry the application-resume stage. */
                 goto detach_failed;
             }
         }
@@ -2129,6 +2171,7 @@ int debug_full_teardown(void *svc,
         curdbgcli = NULL;
         curdbgctx = NULL;
         g_debug_attached = 0;
+        g_debug_detach_owned_stop_pid = 0;
         g_debug_phase = DEBUG_PHASE_DETACHED;
         if (es.valid) elev_restore(&es);
         if (out_result) *out_result = g_debug_detach_result;
@@ -2151,6 +2194,8 @@ int debug_stopgo_handle(int pid, char action) {
     if (g_debug_attached) {
         if (action == 0) {
             if (g_debug_phase == DEBUG_PHASE_RUNNING) {
+                if (g_debug_detach_owned_stop_pid == (uint32_t)pid)
+                    g_debug_detach_owned_stop_pid = 0;
                 scePthreadMutexUnlock(&g_server_mutex);
                 return 0;
             }
@@ -2165,6 +2210,8 @@ int debug_stopgo_handle(int pid, char action) {
             g_stopgo_mode = 2;
         } else if (action == 1) {
             if (g_debug_phase == DEBUG_PHASE_EVENT_STOPPED) {
+                if (g_stopgo_last_signal == 0x11u)
+                    g_debug_detach_owned_stop_pid = (uint32_t)pid;
                 scePthreadMutexUnlock(&g_server_mutex);
                 return 0;
             }
@@ -2189,6 +2236,7 @@ int debug_stopgo_handle(int pid, char action) {
             }
             g_stopgo_last_signal = 0x11;
             g_debug_phase = DEBUG_PHASE_EVENT_STOPPED;
+            g_debug_detach_owned_stop_pid = (uint32_t)pid;
             g_stopgo_mode = 2;
         } else if (action == 2) {
             g_debug_phase = DEBUG_PHASE_DETACHING;
@@ -2257,6 +2305,7 @@ int debug_attach_handle(int fd, struct cmd_packet *packet) {
     }
 
     g_debug_phase = DEBUG_PHASE_ATTACHING;
+    g_debug_detach_owned_stop_pid = 0;
     debug_detach_result_init(&g_debug_detach_result, ap->pid);
     g_debug_detach_cleanup_ok = 0;
     DBGCTX()->pid = ap->pid;
@@ -3025,6 +3074,9 @@ static void debug_handle_breakpoint_resume(void) {
         || (sig == 0 && continue_rc == -1 && continue_errno == 16))
         ? DEBUG_PHASE_RUNNING
         : DEBUG_PHASE_BROKEN;
+    if (g_debug_phase == DEBUG_PHASE_RUNNING
+        && g_debug_detach_owned_stop_pid == (uint32_t)pid)
+        g_debug_detach_owned_stop_pid = 0;
 
     g_stopgo_resume_signal = 0xFFFFFFFFu;
     g_stopgo_resume_pid  = 0;
