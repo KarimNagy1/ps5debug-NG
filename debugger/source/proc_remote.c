@@ -652,6 +652,44 @@ int sys_proc_alloc(uint32_t pid, void **out_addr_ptr, uint64_t length)
     return 0;
 }
 
+/*
+ * Allocate executable target memory inside the caller's already-owned
+ * debugger stop. Unlike sys_proc_alloc(), this path MUST NOT invoke
+ * proc_rpc_stop_target() or proc_detach_or_stop(): the outer verified
+ * debugger session remains responsible for the sole resume/detach.
+ *
+ * Returns 0 on success, -1 for invalid arguments and -2 when the remote
+ * syscall/mapping operation fails. The caller must treat -2 as an uncertain
+ * remote transaction and proceed directly to verified teardown.
+ */
+int sys_proc_alloc_stopped(uint32_t pid, uint64_t length, uint64_t *out_addr)
+{
+    if ((int32_t)pid <= 0 || !out_addr || length == 0u
+        || length > UINT64_MAX - 0x3fffull)
+        return -1;
+
+    length = (length + 0x3fffull) & ~0x3fffull;
+    if (length == 0u || length > (16ULL * 1024ULL * 1024ULL))
+        return -1;
+
+    void *result = freebsd_mmap((unsigned long)pid, (void *)(uintptr_t)0x4000u,
+                                (unsigned long)length, 7, 0x1002, -1, 0);
+    if ((intptr_t)result == -1 || (uintptr_t)result < 0x4000u) {
+        klog_printf("[proc] stopped-session mmap failed for pid=%u len=0x%llx\\n",
+                    pid, (unsigned long long)length);
+        return -2;
+    }
+
+    /* Preserve the permission/cache preparation used by the normal allocator.
+       Both operations stay within the existing stopped transaction. */
+    (void)kernel_mprotect((pid_t)pid, (intptr_t)result, (size_t)length, 7);
+    (void)proc_call_remote_sys((int)pid, 203,
+                               (long)(intptr_t)result, (long)length);
+
+    *out_addr = (uint64_t)(uintptr_t)result;
+    return 0;
+}
+
 int sys_proc_free(uint32_t pid, void *addr, uint64_t length)
 {
     length = (length + 0x3fffull) & ~0x3fffull;

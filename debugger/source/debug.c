@@ -8,6 +8,7 @@
 #include "kern_rw_fast.h"
 #include "debug_state.h"
 #include "verified_detach.h"
+#include "debug_stopped_session.h"
 #include "Zydis.h"
 
 volatile uint32_t g_debug_fast_poll;
@@ -2422,6 +2423,72 @@ static int debug_detach_verified_handle(int fd, unsigned char client_idx) {
     return net_send_all(fd, &result, sizeof(result)) < 0 ? 1 : 0;
 }
 
+static int debug_stopped_session_authorized(uint32_t pid,
+                                                    unsigned char client_idx) {
+    if (!debug_detach_request_authorized(client_idx) || !curdbgctx)
+        return 0;
+    return debug_stopped_session_is_owned(
+        g_debug_attached,
+        (uint32_t)g_debug_phase,
+        (uint32_t)DEBUG_PHASE_EVENT_STOPPED,
+        (uint32_t)DBGCTX()->pid,
+        pid,
+        g_debug_detach_owned_stop_pid,
+        g_stopgo_last_signal);
+}
+
+static int debug_proc_alloc_stopped_handle(
+    int fd, struct cmd_packet *packet, unsigned char client_idx) {
+    if (!packet || !packet->data ||
+        packet->datalen != CMD_DEBUG_PROC_ALLOC_STOPPED_PACKET_SIZE) {
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+    const struct cmd_debug_proc_alloc_stopped_packet *ap =
+        (const struct cmd_debug_proc_alloc_stopped_packet *)packet->data;
+    if (!debug_stopped_session_authorized(ap->pid, client_idx) ||
+        ap->length == 0u ||
+        ap->length > (16ULL * 1024ULL * 1024ULL)) {
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+
+    uint64_t address = 0u;
+    int rc = sys_proc_alloc_stopped(ap->pid, ap->length, &address);
+    if (rc != 0 || address == 0u) {
+        if (rc == -2) g_debug_phase = DEBUG_PHASE_BROKEN;
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+
+    net_send_int32(fd, CMD_SUCCESS);
+    return net_send_all(fd, &address, sizeof(address)) < 0 ? 1 : 0;
+}
+
+static int debug_proc_write_stopped_handle(
+    int fd, struct cmd_packet *packet, unsigned char client_idx) {
+    if (!packet || !packet->data ||
+        packet->datalen < CMD_DEBUG_PROC_WRITE_STOPPED_HEADER_SIZE) {
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+    const struct cmd_debug_proc_write_stopped_packet *wp =
+        (const struct cmd_debug_proc_write_stopped_packet *)packet->data;
+    if (wp->length == 0u || wp->length > 0x10000u ||
+        packet->datalen != CMD_DEBUG_PROC_WRITE_STOPPED_HEADER_SIZE + wp->length ||
+        !debug_stopped_session_authorized(wp->pid, client_idx)) {
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+
+    const uint8_t *bytes =
+        (const uint8_t *)packet->data + CMD_DEBUG_PROC_WRITE_STOPPED_HEADER_SIZE;
+    int rc = proc_write_mem_debug_stopped(wp->pid, wp->address,
+                                          wp->length, bytes);
+    net_send_int32(fd, rc == 0 ? CMD_SUCCESS : CMD_ERROR);
+    return 0;
+}
+
 int debug_set_breakpoint_handle(int fd, struct cmd_packet *packet) {
     if (!g_debug_attached) { net_send_int32(fd, CMD_ERROR); return 1; }
     int pid = DBGCTX()->pid;
@@ -3615,6 +3682,8 @@ int debug_handle(int fd, struct cmd_packet *packet, unsigned char client_idx) {
     case 0xBDBB0001u: return debug_attach_handle(fd, packet);
     case 0xBDBB0002u: return debug_detach_handle(fd, client_idx);
     case CMD_DEBUG_DETACH_VERIFIED: return debug_detach_verified_handle(fd, client_idx);
+    case CMD_DEBUG_PROC_ALLOC_STOPPED: return debug_proc_alloc_stopped_handle(fd, packet, client_idx);
+    case CMD_DEBUG_PROC_WRITE_STOPPED: return debug_proc_write_stopped_handle(fd, packet, client_idx);
     case 0xBDBB0003u: return debug_set_breakpoint_handle(fd, packet);
     case 0xBDBB0004u: return debug_set_watchpoint_handle(fd, packet);
     case 0xBDBB0005u: return debug_get_thread_list_handle(fd, packet);

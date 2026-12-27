@@ -5,6 +5,8 @@
 #include <stdio.h>
 
 #include "verified_detach.h"
+#include "debug_stopped_session.h"
+#include "protocol.h"
 
 #define CHECK(expr) do { \
     if (!(expr)) { \
@@ -103,6 +105,27 @@ static int test_malformed_results_are_rejected(void) {
     return 0;
 }
 
+static int test_stopped_session_commands_require_exact_owner(void) {
+    CHECK(sizeof(struct cmd_debug_proc_alloc_stopped_packet) == 12u);
+    CHECK(sizeof(struct cmd_debug_proc_write_stopped_packet) == 16u);
+    CHECK(CMD_DEBUG_PROC_ALLOC_STOPPED == 0xBDBB0015u);
+    CHECK(CMD_DEBUG_PROC_WRITE_STOPPED == 0xBDBB0016u);
+
+    CHECK(debug_stopped_session_is_owned(
+        1u, 3u, 3u, 4242u, 4242u, 4242u, 0x11u));
+    CHECK(!debug_stopped_session_is_owned(
+        0u, 3u, 3u, 4242u, 4242u, 4242u, 0x11u));
+    CHECK(!debug_stopped_session_is_owned(
+        1u, 2u, 3u, 4242u, 4242u, 4242u, 0x11u));
+    CHECK(!debug_stopped_session_is_owned(
+        1u, 3u, 3u, 4243u, 4242u, 4242u, 0x11u));
+    CHECK(!debug_stopped_session_is_owned(
+        1u, 3u, 3u, 4242u, 4242u, 4243u, 0x11u));
+    CHECK(!debug_stopped_session_is_owned(
+        1u, 3u, 3u, 4242u, 4242u, 4242u, 0x05u));
+    return 0;
+}
+
 static int test_owned_stop_pid_is_exact(void) {
     CHECK(debug_detach_owned_stop_matches(4242u, 4242u));
     CHECK(!debug_detach_owned_stop_matches(4242u, 4243u));
@@ -143,9 +166,10 @@ int main(void) {
         || test_target_gone_is_terminal_but_not_live_success()
         || test_malformed_results_are_rejected()
         || test_owned_stop_pid_is_exact()
+        || test_stopped_session_commands_require_exact_owner()
         || test_ptrace_detach_atomically_releases_owned_stop())
         return 1;
 
-    puts("verified detach contract: 6 groups passed");
+    puts("verified debugger contract: 7 groups passed");
     return 0;
 }

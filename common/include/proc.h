@@ -39,6 +39,11 @@ int proc_find_xrefs_to_handle(int fd, struct cmd_packet *packet);
 struct sys_proc_call_args;
 int proc_remote_alloc(uint32_t pid, uint64_t *out_addr,
                        uint64_t length, uint64_t hint);
+/* One remote mmap within an already-owned debugger stop; never stops or detaches. */
+int sys_proc_alloc_stopped(uint32_t pid, uint64_t length, uint64_t *out_addr);
+/* Debugger-owned SIGSTOP-only write transport; caller validates session ownership. */
+int proc_write_mem_debug_stopped(uint32_t pid, uint64_t address,
+                                 uint32_t length, const void *data);
 int proc_remote_free (uint32_t pid, uint64_t addr, uint64_t length);
 int proc_remote_call (int pid, struct sys_proc_call_args *args);
 
